@@ -46,6 +46,13 @@ grpcAllowedMethods:
 {{- if not (kindIs "map" $pluginsConfig) }}
 {{- fail "router.epp.pluginsConfig must be a map" }}
 {{- end }}
+{{- $pluginsOverlay := eq (include "llm-d-router.pluginsOverlay.present" .) "true" }}
+{{- if $pluginsOverlay }}
+{{- $rawPluginsConfigFile := index .Values.router.epp "pluginsConfigFile" }}
+{{- if or (not (kindIs "string" $rawPluginsConfigFile)) (eq (trim $rawPluginsConfigFile) "") }}
+{{- fail "router.epp.pluginsConfigOverlay requires the selected pluginsConfigFile in the chart ConfigMap" }}
+{{- end }}
+{{- end }}
 {{- $pluginsConfigFile := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
 {{- $pluginsCustomConfig := .Values.router.epp.pluginsCustomConfig | default dict }}
 {{- if and $pluginsConfig (hasKey $pluginsCustomConfig $pluginsConfigFile) }}
@@ -278,6 +285,9 @@ grpcAllowedMethods:
         weight: 1
   {{- end }}
   {{- if $pluginsConfig }}
+  {{- if $pluginsOverlay }}
+  {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $pluginsConfig "path" "" "filename" $pluginsConfigFile) }}
+  {{- end }}
   {{- if and $.checksum (kindIs "slice" $pluginsConfig.schedulingProfiles) }}
     {{- /* Reload checks profile names as a set and applies changes to their plugin lists. */}}
     {{- $profiles := list }}
@@ -331,8 +341,9 @@ data:
 {{- $data := include "llm-d-epp.plugins-config-data" $ }}
 {{- $crossReplica := (.Values.router.epp.crossReplica | default dict).enabled }}
 {{- $sharedPlugins := .Values.router.epp.sharedPlugins }}
+{{- $pluginsOverlay := eq (include "llm-d-router.pluginsOverlay.present" .) "true" }}
 {{- $linked := eq (include "llm-d-router.isLinkedChart" .) "true" }}
-{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins $linked }}
+{{- if or $crossReplica .Values.router.epp.watchConfigFile $sharedPlugins $pluginsOverlay $linked }}
   {{- $files := printf "%s\n" $data | fromYaml }}
   {{- $filename := .Values.router.epp.pluginsConfigFile | default "default-plugins.yaml" }}
   {{- if .Values.router.epp.watchConfigFile }}
@@ -343,12 +354,39 @@ data:
       {{- fail "router.epp.watchConfigFile requires a bundled config or router.epp.pluginsConfig for the selected file" }}
     {{- end }}
   {{- end }}
+  {{- $overlayRawFilename := "" }}
+  {{- if $pluginsOverlay }}
+    {{- $overlayRawFilename = index .Values.router.epp "pluginsConfigFile" }}
+    {{- $customConfigs := .Values.router.epp.pluginsCustomConfig | default dict }}
+    {{- if and (kindIs "string" $overlayRawFilename) (kindIs "map" $customConfigs) (hasKey $customConfigs $overlayRawFilename) }}
+      {{- include "llm-d-router.pluginsOverlay.checkSingleDoc" (dict "raw" (index $customConfigs $overlayRawFilename) "filename" $overlayRawFilename) }}
+    {{- end }}
+    {{- if or (not (kindIs "string" $overlayRawFilename)) (eq (trim $overlayRawFilename) "") (not (hasKey $files $overlayRawFilename)) }}
+      {{- fail "router.epp.pluginsConfigOverlay requires the selected pluginsConfigFile in the chart ConfigMap" }}
+    {{- end }}
+    {{- if not (and (kindIs "map" $customConfigs) (hasKey $customConfigs $overlayRawFilename)) }}
+      {{- include "llm-d-router.pluginsOverlay.checkSingleDoc" (dict "raw" (index $files $overlayRawFilename) "filename" $overlayRawFilename) }}
+    {{- end }}
+    {{- if $sharedPlugins }}
+      {{- $preParsed := index $files $overlayRawFilename | fromYaml }}
+      {{- if and (kindIs "map" $preParsed) (not (hasKey $preParsed "Error")) }}
+        {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $preParsed "path" "" "filename" $overlayRawFilename) }}
+      {{- end }}
+      {{- if kindIs "map" $sharedPlugins }}
+        {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $sharedPlugins "path" "router.epp.sharedPlugins" "filename" $overlayRawFilename) }}
+      {{- end }}
+    {{- end }}
+  {{- end }}
   {{- if $sharedPlugins }}
     {{- if not (hasKey $files $filename) }}
       {{- fail "router.epp.sharedPlugins requires the selected pluginsConfigFile in the chart ConfigMap" }}
     {{- end }}
     {{- $config := include "llm-d-router.sharedPlugins.config" (dict "root" . "config" (index $files $filename | fromYaml)) }}
     {{- $_ := set $files $filename $config }}
+  {{- end }}
+  {{- if $pluginsOverlay }}
+    {{- $config := include "llm-d-router.pluginsOverlay.config" (dict "root" . "raw" (index $files $overlayRawFilename) "filename" $overlayRawFilename "checkedSingleDoc" true) }}
+    {{- $_ := set $files $overlayRawFilename $config }}
   {{- end }}
   {{- if $crossReplica }}
     {{- if not (hasKey $files $filename) }}
@@ -367,7 +405,7 @@ data:
   {{- if $.startupRevision }}
     {{- $_ := set $files $filename (printf "# llm-d-startup-config-revision: %s\n%s" $.startupRevision (index $files $filename)) }}
   {{- end }}
-  {{- if or $sharedPlugins $crossReplica $.startupRevision $linked }}
+  {{- if or $sharedPlugins $pluginsOverlay $crossReplica $.startupRevision $linked }}
     {{- $data = $files | toYaml | nindent 2 }}
   {{- end }}
 {{- end }}

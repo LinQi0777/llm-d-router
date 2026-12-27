@@ -180,7 +180,7 @@ In the disaggregated mode, the built-in EPP config has one scheduling profile fo
 
 The chart also rejects `gateway`, `server.loopback`, `epp.config_text` and `epp.pool_name`.
 
-The EPP config of the engine comes from the same values as in the other charts: `router.epp.pluginsConfigFile`, `pluginsConfig`, `pluginsCustomConfig`, `sharedPlugins`, `parsers`, `metricsDataSource`, `watchConfigFile` and `crossReplica`. The front end of the router and the engine each check the path, the gRPC method and the body fields of a request. The chart copies the three `requestHandler` settings of the EPP config to the front end, so a custom path, a gRPC method or a sanitization policy needs one setting.
+The EPP config of the engine comes from the same values as in the other charts: `router.epp.pluginsConfigFile`, `pluginsConfig`, `pluginsCustomConfig`, `sharedPlugins`, `pluginsConfigOverlay`, `parsers`, `metricsDataSource`, `watchConfigFile` and `crossReplica`. The front end of the router and the engine each check the path, the gRPC method and the body fields of a request. The chart copies the three `requestHandler` settings of the EPP config to the front end, so a custom path, a gRPC method or a sanitization policy needs one setting.
 
 `router.linked` configures the router Deployment. The chart does not read `router.epp.image` and `router.epp.resources`: set `router.linked.image` and `router.linked.resources`. The chart rejects these values, which have no effect on `cmd/router`:
 
@@ -585,6 +585,7 @@ OOM kills during large or concurrent uploads.
 | `router.epp.pluginsConfig` | Structured EPP configuration rendered into `pluginsConfigFile`. | `{}` |
 | `router.epp.pluginsCustomConfig` | Additional raw ConfigMap entries keyed by file name. | `{}` |
 | `router.epp.sharedPlugins` | Plugins appended to the selected `pluginsConfigFile`, keyed by plugin name: `{<name>: {type, parameters}}`. See [Shared Plugins](#shared-plugins). | `{}` |
+| `router.epp.pluginsConfigOverlay` | Partial per-plugin parameter overrides applied to the selected `pluginsConfigFile`. See [Plugin Parameter Overlays](#plugin-parameter-overlays). | `{}` |
 | `router.epp.volumes` | Extra volumes for EPP pod. | `[]` |
 | `router.epp.volumeMounts` | Extra volume mounts for EPP container. | `[]` |
 
@@ -769,6 +770,90 @@ dependency resolves the producer by its default name, the plugin type, unless a
 consumer parameter such as `inFlightLoadProducerName` names it. Key a shared
 producer whose consumers take no such parameter by its type, as `token-producer`
 is above.
+
+#### Plugin Parameter Overlays
+
+`router.epp.pluginsConfigOverlay` overrides parameters on selected plugins in
+the selected `pluginsConfigFile` (built-in, structured `pluginsConfig`, or raw
+`pluginsCustomConfig`) without replacing the full `EndpointPickerConfig`. It
+preserves the base `plugins` list, ordering, scheduling profiles, and unrelated
+parameters.
+
+To tune a parameter on a guide config such as `optimized-baseline-guide.yaml`:
+
+```yaml
+# overlay.yaml
+router:
+  epp:
+    pluginsConfigOverlay:
+      plugins:
+        - selector:
+            type: prefix-cache-affinity-filter
+          parameters:
+            peakPrefillThroughput: 55928
+```
+
+```shell
+helm template my-router config/charts/llm-d-router-standalone \
+  --set router.modelServers.matchLabels.app=my-vllm \
+  --set router.inferencePool.create=false \
+  -f test/perf/config/router-configs/optimized-baseline-guide.yaml \
+  -f overlay.yaml
+```
+
+When a plugin type appears more than once, use `selector.name` to disambiguate.
+For example, `default-plugins.yaml` with `router.latencyPredictor.enabled=true`
+defines both `strict-affinity-filter` and `loose-affinity-filter`:
+
+```yaml
+# latency-overlay.yaml
+router:
+  epp:
+    pluginsConfigOverlay:
+      plugins:
+        - selector:
+            name: strict-affinity-filter
+          parameters:
+            maxTTFTPenaltyMs: 2500
+```
+
+```shell
+helm template my-router config/charts/llm-d-router-gateway \
+  --set router.modelServers.matchLabels.app=my-vllm \
+  --set router.latencyPredictor.enabled=true \
+  -f latency-overlay.yaml
+```
+
+Each entry in `plugins` requires `selector` (`name`, `type`, or both) and a map
+`parameters`. When a plugin entry omits `name`, its effective name is its
+`type`. The chart fails the render if a selector is empty, matches zero plugins,
+matches multiple plugins (listing the matched names so `selector.name` can
+disambiguate), mismatches `name` and `type`, targets the same plugin twice, or
+is combined with an effective `router.epp.flags.config-file` or `config-text`
+override.
+
+Maps merge recursively, scalars and slices replace whole values, and
+map-vs-non-map conflicts fail. An explicit `null` deletes a key, restoring the
+compiled default only for optional fields that have defaults (deleting a
+required field fails EPP validation). Nested empty maps remain `{}`; deleting
+the last key of a plugin's top-level `parameters` omits `parameters`, while an
+empty patch `{}` leaves a pre-existing `parameters: {}` intact. The overlay runs
+after `router.epp.sharedPlugins` and before `router.epp.crossReplica` (and
+before `llm-d-router-linked`'s `revisionGating.localCoordination` default). With
+`router.coordinator.eppTopology=perRole`, roles inherit the top-level overlay;
+set `router.coordinator.roles.<role>.epp.pluginsConfigOverlay` to replace it, or
+to `null` or `{}` to clear it. With `router.epp.watchConfigFile=true`, overlay
+edits update `checksum/config` and `EPP_STARTUP_CONFIG_REVISION` and roll pods.
+Raw `pluginsCustomConfig` inputs must be a single YAML document with unique
+keys (lint raw source files with a strict YAML checker beforehand to catch
+duplicate keys); YAML comments are not retained on re-render. Numeric values in
+the selected base config and overlay parameters, checked after Helm YAML
+parsing, must stay within the IEEE-754 safe integer range
+(`|n| <= 2^53 - 1`, `9007199254740991`); values outside that range are rejected
+to prevent silent precision loss during re-encoding. Decoded strings and map
+keys containing non-ASCII YAML line breaks (`U+0085`, `U+2028`, `U+2029`) are
+also rejected because Helm's YAML serializer does not round-trip them
+losslessly.
 
 #### Rolling back the EPP image and configuration
 

@@ -195,6 +195,11 @@ epp:
   # {<name>: {type, parameters}}. Maps merge across values files, so one values
   # file can hold plugins shared by several releases. A null entry is skipped.
   sharedPlugins: {}
+  # Partial per-plugin parameter overrides applied to the selected
+  # pluginsConfigFile. Each plugins entry takes selector ({name, type}) and
+  # parameters, preserving the base plugin list, ordering, scheduling profiles,
+  # and unrelated parameters.
+  pluginsConfigOverlay: {}
   
   # Define additional container ports
   extraContainerPorts: []

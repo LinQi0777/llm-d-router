@@ -142,7 +142,10 @@ are checked before the mode chain, so a release carrying one is never pointed at
 a replica count or a crossReplica that it also sets.
 */}}
 {{- define "llm-d-router.validations.epp.haMode" -}}
-{{- $_ := include "llm-d-router.epp.flags" . -}}
+{{- $flags := include "llm-d-router.epp.flags" . | fromYaml -}}
+{{- if and (eq (include "llm-d-router.pluginsOverlay.present" .) "true") (or (hasKey $flags "config-file") (hasKey $flags "config-text")) -}}
+  {{- fail "router.epp.pluginsConfigOverlay requires the chart-mounted config; remove the config-file and config-text flag overrides" -}}
+{{- end -}}
 {{- $mode := include "llm-d-router.epp.haMode" . -}}
 {{- $epp := .Values.router.epp -}}
 {{- $standalone := eq (include "llm-d-router.isStandaloneChart" .) "true" -}}

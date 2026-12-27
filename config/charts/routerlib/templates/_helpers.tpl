@@ -1085,6 +1085,12 @@ the EPP drops the fields.
 */}}
 {{- define "llm-d-router.epp.callerFieldsMode" -}}
 {{- $epp := .Values.router.epp | default dict -}}
+{{- if eq (include "llm-d-router.pluginsOverlay.present" .) "true" -}}
+  {{- $rawFile := index $epp "pluginsConfigFile" -}}
+  {{- if or (not (kindIs "string" $rawFile)) (eq (trim $rawFile) "") -}}
+    {{- fail "router.epp.pluginsConfigOverlay requires the selected pluginsConfigFile in the chart ConfigMap" -}}
+  {{- end -}}
+{{- end -}}
 {{- $file := $epp.pluginsConfigFile | default "default-plugins.yaml" -}}
 {{- $custom := $epp.pluginsCustomConfig | default dict -}}
 {{- $handler := dict -}}
@@ -1285,11 +1291,23 @@ behind a coordinator or the llm-d-router-linked chart is in the disaggregated mo
 */}}
 {{- define "llm-d-router.coordinator.eppRoles" -}}
 {{- $coord := .Values.router.coordinator | default dict -}}
+{{- $epp := (.Values.router | default dict).epp | default dict -}}
+{{- $pluginsOverlay := eq (include "llm-d-router.pluginsOverlay.present" .) "true" -}}
+{{- $eppFile := index $epp "pluginsConfigFile" -}}
+{{- $eppPluginsCfg := index $epp "pluginsConfig" -}}
+{{- $eppCustomCfg := index $epp "pluginsCustomConfig" -}}
+{{- $builtinDefault := and (kindIs "string" $eppFile) (eq $eppFile "default-plugins.yaml") (not (and (kindIs "map" $eppPluginsCfg) (gt (len $eppPluginsCfg) 0))) (not (and (kindIs "map" $eppCustomCfg) (hasKey $eppCustomCfg "default-plugins.yaml"))) -}}
 {{- $roles := list -}}
 {{- if include "llm-d-router.coordinator.rolesOwner" . -}}
 {{- range $name := include "llm-d-router.coordinator.roleNames" . | fromYamlArray -}}
   {{- $role := index $coord.roles $name -}}
-  {{- $roles = append $roles (dict "name" $name "plugins" ($role.plugins | default dict) "profile" ($role.profile | default list)) -}}
+  {{- $rolePlugins := $role.plugins | default dict -}}
+  {{- $roleProfile := $role.profile | default list -}}
+  {{- if and $pluginsOverlay $builtinDefault (ne (include "llm-d-router.coordinator.eppTopology" $) "perRole") -}}
+    {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $rolePlugins "path" (printf "router.coordinator.roles.%s.plugins" $name) "filename" "default-plugins.yaml") -}}
+    {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $roleProfile "path" (printf "router.coordinator.roles.%s.profile" $name) "filename" "default-plugins.yaml") -}}
+  {{- end -}}
+  {{- $roles = append $roles (dict "name" $name "plugins" $rolePlugins "profile" $roleProfile) -}}
 {{- end -}}
 {{- end -}}
 {{- toYaml $roles -}}
@@ -1351,13 +1369,70 @@ and the one role, and fullnameOverride cleared.
 {{- $_ = unset $proxy "autoscaling" -}}
 {{- $_ = set $router "proxy" $proxy -}}
 {{- $_ = set $router "coordinator" (dict "enabled" false "eppRole" .role "roles" (dict .role $role)) -}}
-{{- $_ = set $router "epp" (mergeOverwrite $router.epp (deepCopy ($role.epp | default dict))) -}}
+{{- $roleEPP := deepCopy ($role.epp | default dict) -}}
+{{- $hasOverlay := false -}}
+{{- $effectiveOverlay := "" -}}
+{{- if hasKey $roleEPP "pluginsConfigOverlay" -}}
+  {{- $rawOverlay := index $roleEPP "pluginsConfigOverlay" -}}
+  {{- if not (kindIs "invalid" $rawOverlay) -}}
+    {{- $hasOverlay = true -}}
+    {{- $effectiveOverlay = deepCopy $rawOverlay -}}
+  {{- end -}}
+  {{- $_ = unset $roleEPP "pluginsConfigOverlay" -}}
+{{- else if and (hasKey $router.epp "pluginsConfigOverlay") (not (kindIs "invalid" (index $router.epp "pluginsConfigOverlay"))) -}}
+  {{- $hasOverlay = true -}}
+  {{- $effectiveOverlay = deepCopy (index $router.epp "pluginsConfigOverlay") -}}
+{{- end -}}
+{{- $_ = unset $router.epp "pluginsConfigOverlay" -}}
+{{- $_ = set $router "epp" (mergeOverwrite $router.epp $roleEPP) -}}
 {{- $modelServers := $router.modelServers | default dict -}}
 {{- $_ = set $modelServers "matchLabels" (mergeOverwrite ($modelServers.matchLabels | default dict) (deepCopy ($role.matchLabels | default dict))) -}}
 {{- $_ = set $router "modelServers" $modelServers -}}
 {{- /* Helm drops a null value only when the chart has a default for the key. */ -}}
 {{- include "llm-d-router.dropNulls" $router.epp -}}
 {{- include "llm-d-router.dropNulls" $modelServers.matchLabels -}}
+{{- if $hasOverlay -}}
+  {{- $_ = set $router.epp "pluginsConfigOverlay" $effectiveOverlay -}}
+{{- end -}}
+{{- if eq (include "llm-d-router.pluginsOverlay.present" (dict "Values" (dict "router" $router))) "true" -}}
+  {{- $roleFilename := index $router.epp "pluginsConfigFile" -}}
+  {{- if and (kindIs "string" $roleFilename) (ne (trim $roleFilename) "") -}}
+    {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $router.epp.pluginsConfigOverlay "path" "router.epp.pluginsConfigOverlay" "filename" $roleFilename) -}}
+    {{- $roleShared := index $router.epp "sharedPlugins" -}}
+    {{- if and (kindIs "map" $roleShared) (gt (len $roleShared) 0) -}}
+      {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $roleShared "path" "router.epp.sharedPlugins" "filename" $roleFilename) -}}
+    {{- end -}}
+    {{- $rolePluginsCfg := index $router.epp "pluginsConfig" -}}
+    {{- $roleCustomCfg := index $router.epp "pluginsCustomConfig" -}}
+    {{- $hasRolePluginsCfg := and (kindIs "map" $rolePluginsCfg) (gt (len $rolePluginsCfg) 0) -}}
+    {{- $hasRoleCustomFile := and (kindIs "map" $roleCustomCfg) (hasKey $roleCustomCfg $roleFilename) -}}
+    {{- if and $hasRolePluginsCfg (not $hasRoleCustomFile) -}}
+      {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $rolePluginsCfg "path" "" "filename" $roleFilename) -}}
+    {{- end -}}
+    {{- if and $hasRoleCustomFile (not $hasRolePluginsCfg) -}}
+      {{- $rawCustom := index $roleCustomCfg $roleFilename -}}
+      {{- include "llm-d-router.pluginsOverlay.checkSingleDoc" (dict "raw" $rawCustom "filename" $roleFilename) -}}
+      {{- $parsedCustom := $rawCustom | fromYaml -}}
+      {{- if and (kindIs "map" $parsedCustom) (not (hasKey $parsedCustom "Error")) -}}
+        {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" $parsedCustom "path" "" "filename" $roleFilename) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (eq $roleFilename "default-plugins.yaml") (not $hasRolePluginsCfg) (not $hasRoleCustomFile) -}}
+      {{- if kindIs "map" (index $router.epp "metricsDataSource") -}}
+        {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" (index $router.epp "metricsDataSource") "path" "router.epp.metricsDataSource" "filename" $roleFilename) -}}
+      {{- end -}}
+      {{- if kindIs "map" (index $role "plugins") -}}
+        {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" (index $role "plugins") "path" (printf "router.coordinator.roles.%s.plugins" .role) "filename" $roleFilename) -}}
+      {{- end -}}
+      {{- if kindIs "slice" (index $role "profile") -}}
+        {{- include "llm-d-router.pluginsOverlay.checkValues" (dict "val" (index $role "profile") "path" (printf "router.coordinator.roles.%s.profile" .role) "filename" $roleFilename) -}}
+      {{- end -}}
+    {{- else -}}
+      {{- $sanitizedRole := deepCopy (omit $role "plugins" "profile") -}}
+      {{- $_ = set $router "coordinator" (dict "enabled" false "eppRole" .role "roles" (dict .role $sanitizedRole)) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- toYaml $router -}}
 {{- end -}}
 

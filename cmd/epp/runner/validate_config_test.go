@@ -327,6 +327,65 @@ flowControl:
 `,
 			poolName: "epp",
 		},
+		{
+			name: "overlaid_prefix_cache_affinity_filter",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: approx-prefix-cache-producer
+- type: inflight-load-producer
+- type: prefix-cache-affinity-filter
+  parameters:
+    peakPrefillThroughput: 55928
+- type: token-load-scorer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-affinity-filter
+  - pluginRef: token-load-scorer
+`,
+			poolName: "epp",
+		},
+		{
+			name: "overlaid_endpoint_attribute_scorer_adaptive_range",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- name: kv-cache-utilization-scorer
+  type: endpoint-attribute-scorer
+  parameters:
+    attributeKey: KVCacheUsagePercent
+    algorithm:
+      type: linear_lower_is_better
+      normalization:
+        adaptiveRange: {}
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: kv-cache-utilization-scorer
+`,
+			poolName: "epp",
+		},
+		{
+			name: "overlaid_prefix_cache_affinity_filter_unknown_param",
+			configText: `apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+- type: approx-prefix-cache-producer
+- type: inflight-load-producer
+- type: prefix-cache-affinity-filter
+  parameters:
+    peakPrefillThroughputExtra: 55928
+- type: token-load-scorer
+schedulingProfiles:
+- name: default
+  plugins:
+  - pluginRef: prefix-cache-affinity-filter
+  - pluginRef: token-load-scorer
+`,
+			poolName: "epp",
+			wantErr:  `unknown field "peakPrefillThroughputExtra"`,
+		},
 	}
 
 	for _, tc := range tests {
