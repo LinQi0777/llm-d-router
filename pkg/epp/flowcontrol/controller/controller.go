@@ -172,7 +172,7 @@ func NewFlowController(
 			logger logr.Logger,
 			reclamation *internal.ReclamationController,
 		) processor {
-			return internal.NewProcessor(
+			p := internal.NewProcessor(
 				ctx,
 				poolName,
 				registry,
@@ -189,6 +189,8 @@ func NewFlowController(
 				reclamation,
 				fc.config.RequiredStages...,
 			)
+			p.CanRunAhead = fc.config.CanRunAhead
+			return p
 		}
 	} else {
 		fc.processorFactory = deps.ProcessorFactory

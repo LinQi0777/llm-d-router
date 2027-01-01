@@ -19,6 +19,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
@@ -42,8 +44,12 @@ import (
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
 	fcregistry "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/registry"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/inflightload"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/decisionhistory"
 )
 
@@ -580,4 +586,155 @@ func TestNewEndpointPoolFromOptions(t *testing.T) {
 	require.ErrorContains(t, err, "invalid port number 0")
 	_, err = NewEndpointPoolFromOptions("ns", "pool", sel, []int{65536})
 	require.ErrorContains(t, err, "invalid port number 65536")
+}
+
+func checkRunAhead(t *testing.T, detector, limit, children, producer, wantErr string) (*Engine, *Engine) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "endpoints.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("endpoints: []\n"), 0600))
+	cfg := testConfig(func(c *Config) { c.AllowExperimentalPlugins = true })
+	cfg.ConfigText = strings.Replace(fileDiscoveryConfigYAML(path), "plugins:", fmt.Sprintf(`flowControl: {saturationDetector: {pluginRef: %s}, runAheadLimit: %s}
+plugins:
+  - {type: inflight-load-producer, name: authoritative}
+  - {type: inflight-load-producer, name: secondary}
+  - {type: concurrency-detector, name: wide, parameters: {maxConcurrency: 8, inFlightLoadProducerName: authoritative}}
+  - {type: concurrency-detector, name: tight, parameters: {maxConcurrency: 1, inFlightLoadProducerName: %s}}
+  - {type: concurrency-detector, name: tokens, parameters: {concurrencyMode: tokens, maxTokenConcurrency: 100, failOpen: false, headroom: 0, inFlightLoadProducerName: secondary}}
+  - {type: utilization-detector, name: util, parameters: {inFlightLoadProducerName: secondary}}
+  - {type: max-saturation-detector, name: inner, parameters: {detectors: [tight, util]}}
+  - {type: max-saturation-detector, name: outer, parameters: {detectors: %s}}`, detector, limit, producer, children), 1)
+	var logs strings.Builder
+	validation := ValidateConfig(t.Context(), cfg)
+	e, scopedErr := New(t.Context(), cfg, WithRequestScopes())
+	standalone, err := New(t.Context(), cfg, WithLogger(funcr.New(func(_, args string) { logs.WriteString(args) }, funcr.Options{})))
+	require.Equal(t, limit != "null" && wantErr == "", strings.Contains(logs.String(), "and is inactive"))
+	if wantErr != "" {
+		for _, e := range []error{validation, scopedErr, err} {
+			require.ErrorContains(t, e, wantErr)
+		}
+		return nil, nil
+	}
+	require.NoError(t, errors.Join(validation, scopedErr, err))
+	t.Cleanup(func() { CloseCrossReplicaSyncers(e.PluginHandle()) })
+	t.Cleanup(func() { CloseCrossReplicaSyncers(standalone.PluginHandle()) })
+	require.False(t, standalone.RequestScopesEnabled())
+	require.Equal(t, limit != "null", e.RequestScopesEnabled())
+	return e, standalone
+}
+func TestRunAheadEngine_ConfigMatrix(t *testing.T) {
+	for name, detector := range map[string]string{"nil_tokens": "tokens", "nil_util": "util", "nil_requests": "wide"} {
+		t.Run(name, func(t *testing.T) { checkRunAhead(t, detector, "null", "[wide]", "secondary", "") })
+	}
+	for _, tc := range []struct{ name, detector, limit, children, reason string }{
+		{"tokens_zero", "tokens", "0", "[wide]", "decode"}, {"tokens_two", "tokens", "2", "[wide]", "decode"},
+		{"util_zero", "util", "0", "[wide]", "decode"}, {"util_two", "util", "2", "[wide]", "decode"},
+		{"negative_limit", "outer", "-1", "[wide]", "runAheadLimit"}, {"no_decode_child", "outer", "0", "[wide], stages: {wide: [prefill]}", "decode"},
+		{"only_tokens_and_utilization", "outer", "0", "[tokens, util]", "tokens"}, {"divergent_nested", "outer", "0", "[inner, wide]", "shared decode"},
+		{"divergent_wide_first", "outer", "0", "[wide, tight]", "shared decode"}, {"divergent_tight_first", "outer", "0", "[tight, wide]", "shared decode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkRunAhead(t, tc.detector, tc.limit, tc.children, "secondary", tc.reason) })
+	}
+	stage := fwkfc.SaturationStageDecode
+	ctx, eps := fwkfc.WithSaturationStage(t.Context(), stage), []fwkdl.Endpoint{fwkdl.NewEndpoint(nil, nil)}
+	for _, tc := range []struct{ name, children, producer string }{
+		{"prefill_only", "[tight, wide], stages: {tight: [prefill], wide: [decode]}", "secondary"},
+		{"nested_prefill", "[inner, wide], stages: {inner: [prefill], wide: [decode]}", "secondary"},
+		{"shared_wide_first", "[wide, tight]", "authoritative"}, {"shared_tight_first", "[tight, wide]", "authoritative"},
+		{"unscoped_siblings", "[util, tokens, wide]", "secondary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, standalone := checkRunAhead(t, "outer", "2", tc.children, tc.producer, "")
+			wide := e.PluginHandle().Plugin("wide").(fwkfc.SaturationDetector)
+			require.Same(t, e.PluginHandle().Plugin("authoritative"), resolveInFlightLoadProducer(e.PluginHandle(), wide))
+			require.True(t, e.stageHolds.AcquireHold("p", stage))
+			require.Equal(t, 0.1, wide.Saturation(ctx, eps))
+			require.True(t, e.stageHolds.ReleaseHold("p", stage))
+			p := standalone.PluginHandle().Plugin("wide").(leafDetector)
+			require.True(t, p.ReserveDispatch("r"))
+			require.Equal(t, 0.125, p.Saturation(ctx, eps))
+		})
+	}
+}
+
+type branchDetector interface {
+	fwkfc.SaturationDetector
+	ChildDetectors() []fwkfc.SaturationDetector
+}
+type nilChild struct {
+	branchDetector
+	fwkfc.StageHoldTracker
+}
+type leafDetector interface {
+	fwksched.Filter
+	fwkfc.SaturationDetector
+	fwkfc.StageHoldTracker
+	fwkplugin.ConsumerPlugin
+}
+type countedLeaf struct {
+	leafDetector
+	limits [][]int64
+}
+
+func (d nilChild) ChildDetectors() []fwkfc.SaturationDetector {
+	return append(d.branchDetector.ChildDetectors(), nil)
+}
+func (d countedLeaf) SetRunAheadLimit(stage string, limit int64) error {
+	d.limits[0] = append(d.limits[0], limit)
+	return d.leafDetector.SetRunAheadLimit(stage, limit)
+}
+func TestRunAheadEngine_GraphEdgeCases(t *testing.T) {
+	run := func(t *testing.T, key, plugin, children, wantErr string) [][]int64 {
+		t.Helper()
+		snapshotPluginRegistry(t)
+		var limits [][]int64
+		orig := fwkplugin.Registry[key]
+		fwkplugin.Registry[key] = func(n string, d *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+			p, err := orig(n, d, h)
+			if err != nil || n != plugin {
+				return p, err
+			}
+			switch n {
+			case "inner":
+				return struct{ branchDetector }{p.(branchDetector)}, nil
+			case "outer":
+				return nilChild{p.(branchDetector), p.(fwkfc.StageHoldTracker)}, nil
+			case "authoritative":
+				if wantErr != "" {
+					return struct {
+						fwkplugin.ProducerPlugin
+						fwkdl.LocalInFlightLoadReader
+					}{p.(fwkplugin.ProducerPlugin), p.(fwkdl.LocalInFlightLoadReader)}, nil
+				}
+				return struct {
+					*inflightload.InFlightLoadProducer
+					flags []string
+				}{p.(*inflightload.InFlightLoadProducer), []string{n}}, nil
+			default:
+				limits = append(limits, nil)
+				return countedLeaf{p.(leafDetector), limits[len(limits)-1:]}, nil
+			}
+		}
+		checkRunAhead(t, "outer", "3", children, "authoritative", wantErr)
+		return limits
+	}
+	counted := [][]int64{{3}, {3}, {0}}
+	for _, tc := range []struct {
+		name, key, plugin, children string
+		wantLimits                  [][]int64
+	}{
+		{"slice_value_detector", concurrency.ConcurrencyDetectorType, "wide", "[wide]", counted},
+		{"nil_child", composite.MaxSaturationDetectorType, "outer", "[wide]", nil},
+		{"slice_value_producer", inflightload.InFlightLoadProducerType, "authoritative", "[wide, tight]", nil},
+		{"diamond_composite_calls_set_run_ahead_limit_once", concurrency.ConcurrencyDetectorType, "tight", "[inner, tight]", counted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.wantLimits, run(t, tc.key, tc.plugin, tc.children, ""))
+		})
+	}
+	for _, tc := range []struct{ name, key, plugin, children, reason string }{
+		{"non_tracker_bridge", composite.MaxSaturationDetectorType, "inner", "[inner]", "decode"},
+		{"endpoint_only_reader_wrapper_rejected", inflightload.InFlightLoadProducerType, "authoritative", "[wide]", "HasInFlightRequest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { run(t, tc.key, tc.plugin, tc.children, tc.reason) })
+	}
 }

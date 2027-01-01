@@ -24,10 +24,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -2437,6 +2439,48 @@ func TestLoadTrustedCallerAuth_Errors(t *testing.T) {
 
 			handle := testutils.NewTestHandle(t.Context())
 			_, err = InstantiateAndConfigure(rawCfg, handle, logger)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestRunAheadValidation(t *testing.T) {
+	registerTestPlugins(t)
+	RegisterFeatureGate(flowcontrol.FeatureGate, false)
+	load := func(t *testing.T, det, mode, stages, limit, gate string) *configapiv1.EndpointPickerConfig {
+		t.Helper()
+		text := strings.Replace(successFlowControlConfigText, "plugins:", fmt.Sprintf(`plugins:
+- {name: c, type: concurrency-detector, parameters: {concurrencyMode: %s, maxConcurrency: 8, maxTokenConcurrency: 100}}
+- {name: u, type: utilization-detector}
+- {name: both, type: max-saturation-detector, parameters: {detectors: [c, u], stages: {%s}}}`, mode, stages), 1)
+		text += fmt.Sprintf("  runAheadLimit: %s\n  saturationDetector: {pluginRef: %s}\n", limit, det)
+		raw, _, err := LoadRawConfig([]byte(text), logr.Discard(), flowcontrol.FeatureGate+"="+gate)
+		require.NoError(t, err)
+		return raw
+	}
+	for _, tc := range []struct{ name, det, mode, stages, limit string }{
+		{"tokens", "c", "tokens", "", "0"}, {"requests_zero", "c", "requests", "", "0"}, {"hybrid", "c", "hybrid", "", "2"},
+		{"composite_requests", "both", "requests", "u: [prefill], c: [decode]", "0"},
+		{"composite_hybrid", "both", "hybrid", "u: [prefill]", "0"}, {"composite_tokens", "both", "tokens", "u: [prefill]", "0"},
+		{"composite_unscoped_utilization", "both", "requests", "c: [decode]", "0"},
+		{"composite_no_decode", "both", "requests", "u: [prefill], c: [prefill]", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := load(t, tc.det, tc.mode, tc.stages, tc.limit, "true")
+			cfg, err := InstantiateAndConfigure(raw.DeepCopy(), fwkplugin.NewEppHandle(t.Context(), nil), logr.Discard())
+			require.NoError(t, err)
+			require.NotSame(t, raw.FlowControl.RunAheadLimit, cfg.FlowControlConfig.RunAheadLimit)
+			require.Equal(t, tc.limit, strconv.FormatInt(*cfg.FlowControlConfig.RunAheadLimit, 10))
+		})
+	}
+	for _, tc := range []struct{ name, det, limit, gate, wantErr string }{
+		{"negative", "c", "-1", "true", "between"}, {"overflow", "c", "2147483648", "true", "between"},
+		{"disabled_gate", "c", "0", "false", "feature gate"},
+		{"explicit_utilization", "u", "0", "true", "holds"}, {"default_utilization", "", "0", "true", "holds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := load(t, tc.det, "requests", "", tc.limit, tc.gate)
+			_, err := InstantiateAndConfigure(raw.DeepCopy(), fwkplugin.NewEppHandle(t.Context(), nil), logr.Discard())
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}

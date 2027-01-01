@@ -333,7 +333,7 @@ func TestDispatchCycle_CancelledBesideLiveQueue_TriggersReclamation(t *testing.T
 	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "a live request beside a cancelled one is still demand")
 }
 
-func TestBandHasWaitingRequests_DrainedQueueWithNilHead(t *testing.T) {
+func TestWaitingSaturation_DrainedQueueWithNilHead(t *testing.T) {
 	t.Parallel()
 	// A cleanup sweep drained the queue but has not updated its length yet.
 	drained := &fwkfcmocks.MockFlowQueueAccessor{FlowKeyV: testFlow, LenV: 1}
@@ -343,7 +343,7 @@ func TestBandHasWaitingRequests_DrainedQueueWithNilHead(t *testing.T) {
 			callback(drained)
 		},
 	}
-	assert.False(t, bandHasWaitingRequests(band), "a queue with no head has no waiting request")
+	assert.Zero(t, (&Processor{}).waitingSaturation(band, 1, 0), "a queue with no head has no waiting request")
 }
 
 func TestDispatchCycle_VictimNotStrictlyLower_NoReclamation(t *testing.T) {
@@ -410,11 +410,11 @@ func TestMaybeReclaim_ZeroCeilingBand_NotEligibleDemand(t *testing.T) {
 
 	// A zero-ceiling band is permanently blocked by policy; no amount of reclamation can unblock
 	// it, so its queue must not count as eviction demand.
-	h.processor.maybeReclaim(h.ctx, 1.0, []int{testFlow.Priority}, []float64{0}, 0)
+	h.processor.maybeReclaim(h.ctx, 1.0, 0, []int{testFlow.Priority}, []float64{0}, 0)
 	assert.Empty(t, evictor.totalEvictCalls(), "a zero-ceiling band must not trigger reclamation")
 
 	// Positive control: the same demand against an attainable ceiling reclaims.
-	h.processor.maybeReclaim(h.ctx, 1.0, []int{testFlow.Priority}, []float64{0.9}, 0)
+	h.processor.maybeReclaim(h.ctx, 1.0, 0, []int{testFlow.Priority}, []float64{0.9}, 0)
 	assert.Equal(t, []int{1}, evictor.totalEvictCalls(), "an attainable blocked ceiling must reclaim")
 }
 

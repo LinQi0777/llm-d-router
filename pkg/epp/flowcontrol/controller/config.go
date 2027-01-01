@@ -23,6 +23,7 @@ import (
 
 	configapiv1 "github.com/llm-d/llm-d-router/apix/config/v1"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 )
 
 const (
@@ -112,6 +113,9 @@ type Config struct {
 	// stages SaturationDetector declares via flowcontrol.RequiredStagesDetector. Not exposed through
 	// the API configuration.
 	RequiredStages []string
+
+	// CanRunAhead selects requests eligible for extra decode capacity when run-ahead is enabled.
+	CanRunAhead func(flowcontrol.FlowControlRequest) bool
 }
 
 // CrossReplicaConfig configures publication of this replica's queued work per priority band to

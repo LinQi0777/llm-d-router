@@ -106,6 +106,7 @@ type Processor struct {
 	saturationDetector   flowcontrol.SaturationDetector
 	burstDrain           bool
 	requiredStages       []string
+	CanRunAhead          func(flowcontrol.FlowControlRequest) bool
 	endpointCandidates   contracts.EndpointCandidates
 	usageLimitPolicy     flowcontrol.UsageLimitPolicy
 	bandSelectionPolicy  flowcontrol.BandSelectionPolicy
@@ -688,6 +689,7 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	}()
 
 	prefill, decode := p.partitionEndpoints(pool)
+	ordinaryDecode := 0.0
 
 	saturation := -1.0
 	unavailable := len(pool) == 0
@@ -711,7 +713,12 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			}
 			continue
 		}
-		stageSat := p.saturationDetector.Saturation(flowcontrol.WithSaturationStage(ctx, part.name), part.endpoints)
+		stageCtx := flowcontrol.WithSaturationStage(ctx, part.name)
+		stageSat := p.saturationDetector.Saturation(stageCtx, part.endpoints)
+		// Reclamation needs the ordinary deficit even when both classes are blocked.
+		if p.CanRunAhead != nil && part.name == flowcontrol.SaturationStageDecode && stageSat > 0 && (stageSat < 1 || p.reclamation != nil) {
+			ordinaryDecode = p.saturationDetector.Saturation(flowcontrol.WithoutRunAhead(stageCtx), part.endpoints)
+		}
 		metrics.RecordFlowControlPoolSaturation(p.poolName, part.name, stageSat)
 		if stageSat > saturation {
 			saturation = stageSat
@@ -781,13 +788,20 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 			continue
 		}
 
+		// When only the extra allowance has room, keep the order within each flow
+		// and let the fairness policy choose among flows that can make progress.
+		onlyAhead := p.CanRunAhead != nil && ordinaryDecode >= ceilings[i]
+		if onlyAhead {
+			originalBand = runAheadBand{originalBand, p.CanRunAhead}
+			breakIdx = min(breakIdx, i)
+		}
 		item, err := p.selectItem(ctx, originalBand)
 		if err != nil {
 			p.logger.Error(err, "Failed to select item, skipping priority band for this cycle",
 				"priority", priority)
 			continue // Continue to the next band to maximize work conservation.
 		}
-		if item == nil {
+		if item == nil || onlyAhead && !p.CanRunAhead(item.OriginalRequest()) {
 			continue
 		}
 
@@ -812,11 +826,11 @@ func (p *Processor) dispatchStep(ctx context.Context, pool []fwkdl.Endpoint, dis
 	// reclamation is evaluated there to recover capacity for the work it holds back.
 	if breakIdx < len(priorities) {
 		p.logger.V(logutil.DEBUG).Info("Priority band is saturated; enforcing HoL blocking.",
-			"priority", priorities[breakIdx], "saturation", saturation, "usageLimit", ceilings[breakIdx])
+			"priority", priorities[breakIdx], "saturation", max(saturation, ordinaryDecode), "usageLimit", ceilings[breakIdx])
 		// A pool that is empty or has no endpoints for a required stage cannot dispatch the blocked work
 		// until an endpoint appears, so revoking in-flight requests would free nothing it can use.
 		if p.reclamation != nil && !unavailable {
-			p.maybeReclaim(ctx, saturation, priorities, ceilings, breakIdx)
+			p.maybeReclaim(ctx, saturation, ordinaryDecode, priorities, ceilings, breakIdx)
 		}
 	}
 	return dispatchStepBlocked
@@ -880,6 +894,42 @@ func (p *Processor) partitionEndpoints(endpoints []fwkdl.Endpoint) (prefill, dec
 	decode = append(decode, interleaved...)
 	p.prefillEndpoints, p.decodeEndpoints, p.interleavedEndpoints = prefill, decode, interleaved
 	return prefill, decode
+}
+
+type runAheadBand struct {
+	flowcontrol.PriorityBandAccessor
+	eligible func(flowcontrol.FlowControlRequest) bool
+}
+
+func (b runAheadBand) allows(q flowcontrol.FlowQueueAccessor) bool {
+	if q == nil {
+		return false
+	}
+	item := q.Peek()
+	return item != nil && b.eligible(item.OriginalRequest())
+}
+
+func (b runAheadBand) IterateQueues(visit func(flowcontrol.FlowQueueAccessor) bool) {
+	b.PriorityBandAccessor.IterateQueues(func(q flowcontrol.FlowQueueAccessor) bool {
+		return !b.allows(q) || visit(q)
+	})
+}
+
+func (b runAheadBand) Queue(id string) flowcontrol.FlowQueueAccessor {
+	q := b.PriorityBandAccessor.Queue(id)
+	if b.allows(q) {
+		return q
+	}
+	return nil
+}
+
+func (b runAheadBand) FlowKeys() []flowcontrol.FlowKey {
+	var keys []flowcontrol.FlowKey
+	b.IterateQueues(func(q flowcontrol.FlowQueueAccessor) bool {
+		keys = append(keys, q.FlowKey())
+		return true
+	})
+	return keys
 }
 
 // selectItem applies the configured fairness and ordering policies to select a single item.

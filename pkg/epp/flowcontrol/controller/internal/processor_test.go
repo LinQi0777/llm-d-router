@@ -48,6 +48,7 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkfcmocks "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol/mocks"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	attrconcurrency "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/concurrency"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/bandselection/crossbandfairness"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/composite"
@@ -2708,6 +2709,71 @@ func TestProcessor_RequiredStages_CapacityRejection(t *testing.T) {
 			h.processor.enqueue(item)
 			require.NotNil(t, item.FinalState())
 			assert.Equal(t, tc.wantOutcome, item.FinalState().Outcome)
+		})
+	}
+}
+
+func TestProcessor_RunAhead(t *testing.T) {
+	h := newTestHarness(t, testCleanupTick)
+	h.processor.CanRunAhead = func(req flowcontrol.FlowControlRequest) bool { return req.ID() == "prefill" }
+	full := true
+	h.saturationDetector.SaturationFunc = func(ctx context.Context, _ []fwkdl.Endpoint) float64 {
+		if full && flowcontrol.RunAheadExcluded(ctx) {
+			return 1
+		}
+		return .8
+	}
+	other := flowcontrol.FlowKey{ID: "other", Priority: testFlow.Priority}
+	ordinary, prefill := h.newTestItem("ordinary", testFlow, testTTL), h.newTestItem("prefill", other, testTTL)
+	require.NoError(t, h.addQueue(testFlow).Add(ordinary))
+	require.NoError(t, h.addQueue(other).Add(prefill))
+	require.True(t, h.processor.dispatchCycle(t.Context()))
+	require.Nil(t, ordinary.FinalState())
+	require.Equal(t, types.QueueOutcomeDispatched, prefill.FinalState().Outcome)
+	require.False(t, h.processor.dispatchCycle(t.Context()))
+	full = false
+	require.True(t, h.processor.dispatchCycle(t.Context()))
+	require.Equal(t, types.QueueOutcomeDispatched, ordinary.FinalState().Outcome)
+}
+
+func TestProcessor_RunAheadReclamation(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		prefill, ordinary int
+		load, evictions   int
+	}{
+		{"prefill", 10, 0, 8, 1},
+		{"ordinary", 0, 10, 8, 2},
+		{"mixed", 10, 10, 8, 2},
+		{"prefill_first", 10, 5, 8, 1},
+		{"ordinary_first", 5, 10, 8, 2},
+		{"prefill_at_capacity", 10, 0, 10, 1},
+		{"ordinary_at_capacity", 0, 10, 10, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sd := newConcurrencyDetectorForTest(t, "real", `{"concurrencyMode":"requests","maxConcurrency":8}`)
+			require.NoError(t, sd.(flowcontrol.StageHoldTracker).SetRunAheadLimit(flowcontrol.SaturationStageDecode, 2))
+			h := newTestHarness(t, testCleanupTick, withSaturationDetector(sd))
+			h.processor.CanRunAhead = func(req flowcontrol.FlowControlRequest) bool { return req.ID() == "prefill" }
+			ceiling := float64(tc.load) / 10
+			h.processor.usageLimitPolicy = usagelimits.NewConstPolicy("", ceiling)
+			ep := newFreshEndpointForTest()
+			ep.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: int64(tc.load)})
+			h.endpointCandidates.Candidates = append(roleEndpoints(bylabel.RolePrefill), ep)
+			ctx := flowcontrol.WithSaturationStage(t.Context(), flowcontrol.SaturationStageDecode)
+			require.Equal(t, ceiling, sd.Saturation(ctx, []fwkdl.Endpoint{ep}))
+			require.Equal(t, float64(tc.load)/8, sd.Saturation(flowcontrol.WithoutRunAhead(ctx), []fwkdl.Endpoint{ep}))
+			e := &fakeInFlightEvictor{inFlight: tc.load, evictable: tc.load, victimPriority: -1, hasVictim: true}
+			withReclamation(h, e, testReclamationConfig)
+			for _, key := range []flowcontrol.FlowKey{{ID: "prefill", Priority: tc.prefill}, {ID: "ordinary", Priority: tc.ordinary}} {
+				if key.Priority > 0 {
+					require.NoError(t, h.addQueue(key).Add(h.newTestItem(key.ID, key, testTTL)))
+				}
+			}
+			require.False(t, h.processor.dispatchCycle(h.ctx))
+			assert.Equal(t, []int{tc.evictions}, e.totalEvictCalls())
+			ep.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: int64(tc.load - 1)})
+			assert.Equal(t, tc.prefill > 0, h.processor.dispatchCycle(h.ctx))
 		})
 	}
 }

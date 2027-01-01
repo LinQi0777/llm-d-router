@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -37,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -44,12 +46,23 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpcframe"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/grpctest"
+	sglangapiv1 "github.com/llm-d/llm-d-router/pkg/common/grpc/sglang/gen/apiv1"
 	"github.com/llm-d/llm-d-router/pkg/common/grpc/vllm/gen/vllmpb"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/common/routing"
+	"github.com/llm-d/llm-d-router/pkg/coordinator/config"
 	"github.com/llm-d/llm-d-router/pkg/epp/engine"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
 	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	localsyncer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/cross_plugin/local"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/flowcontrol/saturationdetector/concurrency"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/headerprofile"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling/capture"
 )
 
@@ -99,12 +112,17 @@ func writeEndpoints(t *testing.T, addrs ...string) string {
 // stop cancels it and returns its error.
 func startRouter(t *testing.T, cfg *routerConfig) (url string, stop func() error) {
 	t.Helper()
+	return startRouterWithScopes(t, cfg, hasPreDecodeWorkerStage(cfg.coordinator.Pipeline.Steps))
+}
+
+func startRouterWithScopes(t *testing.T, cfg *routerConfig, multiStage bool) (url string, stop func() error) {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	url = "http://" + lis.Addr().String()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- runRouter(ctx, cfg, lis) }()
+	go func() { done <- runRouter(ctx, cfg, lis, multiStage) }()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, http.StatusOK, readyzStatus(url))
 	}, 10*time.Second, 20*time.Millisecond)
@@ -567,7 +585,7 @@ epp:
 			// Bounds a router that starts serving instead of failing.
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			require.ErrorContains(t, runRouter(ctx, cfg, lis), tc.want)
+			require.ErrorContains(t, runRouter(ctx, cfg, lis, hasPreDecodeWorkerStage(cfg.coordinator.Pipeline.Steps)), tc.want)
 		})
 	}
 }
@@ -667,4 +685,499 @@ func TestNewManager_MetricsCertDirWithoutFiles(t *testing.T) {
 	_, err := buildManager(t, "  metrics_cert_dir: "+t.TempDir()+"\n")
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.ErrorContains(t, err, "server.metrics_cert_dir")
+}
+
+type detector interface {
+	fwkfc.SaturationDetector
+	fwkfc.StageHoldTracker
+	fwksched.Filter
+	fwkplugin.ConsumerPlugin
+}
+type runAhead struct {
+	detector
+	h                                   fwkplugin.Handle
+	t                                   *testing.T
+	url                                 string
+	ctx                                 context.Context
+	calls                               chan workerLeg
+	pending, decoding                   []workerLeg
+	results                             chan error
+	admitted, holds, acquired, prefills atomic.Int64
+	local412                            atomic.Bool
+	decode                              atomic.Pointer[fwkdl.Endpoint]
+	transfers                           [][2]int64
+	eos                                 chan struct{}
+}
+
+func (d *runAhead) ReserveDispatch(id string) bool {
+	d.admitted.Add(1)
+	return assert.True(d.t, d.detector.ReserveDispatch(id))
+}
+func (d *runAhead) AcquireHold(id, stage string) bool {
+	d.holds.Add(1)
+	d.acquired.Add(1)
+	return assert.True(d.t, d.detector.AcquireHold(id, stage))
+}
+func (d *runAhead) ReleaseHold(id, stage string) bool {
+	d.holds.Add(-1)
+	return assert.True(d.t, d.detector.ReleaseHold(id, stage))
+}
+func (d *runAhead) Saturation(ctx context.Context, eps []fwkdl.Endpoint) float64 {
+	if fwkfc.SaturationStageFromContext(ctx) == "decode" && len(eps) > 0 {
+		d.decode.Store(new(eps[0]))
+	}
+	return d.detector.Saturation(ctx, eps)
+}
+func (d *runAhead) load(role string) int64 {
+	n, _ := d.h.Plugin("inflight-load-producer").(fwkdl.LocalInFlightLoadReader).LocalInFlightLoad("default/" + role)
+	return n
+}
+func (d *runAhead) WithLoadTransition(fn func()) {
+	d.detector.WithLoadTransition(func() { fn(); d.transfers = append(d.transfers, [2]int64{d.load("decode"), d.holds.Load()}) })
+}
+func (d *runAhead) ResponseBody(_ context.Context, _ *fwksched.InferenceRequest, r *fwkrh.Response, ep *fwkdl.EndpointMetadata) {
+	if r.EndOfStream && ep.ID.Name == "decode" {
+		d.eos <- struct{}{}
+	}
+}
+func (*runAhead) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward}
+}
+func (d *runAhead) PreRequest(ctx context.Context, r *fwksched.InferenceRequest, _ *fwksched.SchedulingResult) error {
+	if routing.IsConditionalDecode(r.Headers) {
+		fwkrh.PutConditionalDecodeDecision(r, fwkrh.ConditionalDecodeForward)
+	}
+	if d.local412.Swap(false) {
+		return errcommon.Error{Code: errcommon.PreconditionFailed, Msg: "local cache miss"}
+	}
+	return ctx.Err()
+}
+
+type workerLeg struct {
+	http.ResponseWriter
+	role     string
+	stream   bool
+	canceled <-chan struct{}
+	done     chan struct{}
+}
+
+func (l workerLeg) reply(body string) { _, _ = io.WriteString(l, body); close(l.done) }
+func (d *runAhead) next(role string) workerLeg {
+	select {
+	case leg := <-d.calls:
+		require.Equal(d.t, role, leg.role)
+		return leg
+	case err := <-d.results:
+		d.t.Fatalf("finished before %s: %v", role, err)
+	case <-d.ctx.Done():
+		d.t.Fatal(d.ctx.Err())
+	}
+	return workerLeg{}
+}
+func startRunAheadRouter(t *testing.T, limit int, mode string, force bool, reruns int) *runAhead {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	d := &runAhead{t: t, ctx: ctx, eos: make(chan struct{}, 16), calls: make(chan workerLeg, 16), results: make(chan error, 16)}
+	missing, eps := strings.HasPrefix(mode, "no_decode"), make([]string, 0, 2)
+	for _, role := range map[bool][]string{true: {"prefill"}, false: {"prefill", "decode"}}[missing] {
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /", func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set(reqcommon.HeaderContentType, "application/json")
+			if role == "prefill" {
+				w.Header().Set(routing.PrefillEndpointHeader, r.Host)
+			}
+			if mode == "sglang" {
+				w.Header().Set(reqcommon.HeaderContentType, grpcframe.MediaType)
+				w.Header().Set("Trailer", grpcframe.HeaderStatus)
+				_ = http.NewResponseController(w).Flush()
+				w.Header().Set(grpcframe.HeaderStatus, grpcframe.StatusOK)
+			}
+			done := make(chan struct{})
+			leg := workerLeg{w, role, strings.Contains(string(body), `"stream":true`), r.Context().Done(), done}
+			if missing {
+				d.prefills.Add(1)
+				leg.reply(kvReply)
+				return
+			}
+			d.calls <- leg
+			select {
+			case <-done:
+			case <-t.Context().Done():
+			}
+		})
+		srv := grpctest.NewH2CServer(t, mux)
+		host, port, _ := strings.Cut(srv.Listener.Addr().String(), ":")
+		eps = append(eps, fmt.Sprintf("  - {name: %[1]s, address: %q, port: %q, labels: {llm-d.ai/role: %[1]s}}", role, host, port))
+	}
+	key, ref, connector, extras := concurrency.ConcurrencyDetectorType, concurrency.ConcurrencyDetectorType, "kv-nixl", ""
+	params := fmt.Sprintf("{maxConcurrency: 8, headroom: 0, failOpen: %t, endpointOverrides: [{matchLabels: {llm-d.ai/role: prefill}, maxConcurrency: %d}]}", mode == "fail_open", 8+max(limit, 0))
+	setting := map[int]string{0: ", runAheadLimit: 0", 2: ", runAheadLimit: 2"}[limit]
+	decodeFilters := "{pluginRef: decode-filter}"
+	switch mode {
+	case "no_decode_limit_0_composite":
+		ref, extras = "max-saturation-detector", ", {type: max-saturation-detector, parameters: {detectors: [concurrency-detector]}}"
+	case "prefix", "prefix_concurrency_first":
+		if mode == "prefix" {
+			decodeFilters += ", {pluginRef: concurrency-detector}"
+		} else {
+			decodeFilters = "{pluginRef: concurrency-detector}, " + decodeFilters
+		}
+		extras = `, {type: prefix-cache-aware-admitter, parameters: {saturationDetectorRef: concurrency-detector, shedThreshold: 1, minHitRatio: 1, minUncachedTokens: 32, sheddablePriorityBelow: 1}},
+      {type: approx-prefix-cache-producer, parameters: {autoTune: false, lruCapacityPerServer: 1}}`
+	case "sglang":
+		connector, extras = "kv-sglang", ", {type: sglanggrpc-parser}"
+	}
+	cfg, err := loadConfig(writeConfig(t, fmt.Sprintf(`
+server: {secure_serving: false, metrics_port: 0, shutdown_timeout: 5s}
+pipeline: {kv_connector: %s, max_step_reruns: %d, steps: [%s{type: prefill}, {type: decode}]}
+epp:
+  pool_name: pool
+  allow_experimental_plugins: true
+  config_text: |
+    apiVersion: llm-d.ai/v1
+    kind: EndpointPickerConfig
+    featureGates: [flowControl]
+    flowControl: {maxRequests: "16", priorityBands: [{priority: 0, maxRequests: "16"}], saturationDetector: {pluginRef: %s}, noEndpointRequestTTL: 100ms%s}
+    plugins: [{type: file-discovery, parameters: {path: %q, watchFile: false}},
+      {type: header-profile-handler, parameters: {reportPrefillEndpoint: true}},
+      {type: random-picker}, {type: prefill-filter}, {type: decode-filter},
+      {type: %s, parameters: %s}%s]
+    %s
+    schedulingProfiles:
+    - {name: prefill, plugins: [{pluginRef: prefill-filter}, {pluginRef: random-picker}]}
+    - {name: decode, plugins: [%s, {pluginRef: random-picker}]}
+    dataLayer: {discovery: {endpoints: {pluginRef: file-discovery}}}
+`, connector, reruns, map[string]string{"probe": "{type: conditional-decode}, "}[mode], ref, setting, writeConfig(t, "endpoints:\n"+strings.Join(eps, "\n")), key, params, extras, map[string]string{"sglang": "requestHandler: {parsers: [{pluginRef: sglanggrpc-parser}]}"}[mode], decodeFilters)))
+	require.NoError(t, err)
+	cfg.coordinator.Pipeline.ForceStream, cfg.coordinator.Pipeline.ForceStreamDelivery = force, "buffered"
+	engine.RegisterInTreePlugins()
+	orig := fwkplugin.Registry[key]
+	fwkplugin.Registry[key] = func(name string, params *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		plugin, err := orig(name, params, h)
+		if err != nil {
+			return nil, err
+		}
+		d.detector, d.h = plugin.(detector), h
+		return d, nil
+	}
+	t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+	url, stop := startRouterWithScopes(t, cfg, true)
+	d.url = url
+	t.Cleanup(func() {
+		require.NoError(t, stop())
+		require.Zero(t, d.holds.Load())
+		require.Empty(t, d.calls)
+		for _, v := range d.transfers {
+			require.LessOrEqual(t, v[0]+v[1], int64(8+max(0, limit)))
+		}
+		if mode == "sglang" && limit == 0 {
+			require.Equal(t, [][2]int64{{0, 1}, {1, 0}, {0, 1}, {1, 0}, {0, 0}}, slices.Compact(d.transfers))
+		}
+	})
+	return d
+}
+func TestScopePipelineSelection(t *testing.T) {
+	require.False(t, hasPreDecodeWorkerStage(nil) || hasPreDecodeWorkerStage([]config.StepConfig{{Type: "prefill"}}))
+	for stage, want := range map[string]bool{"render": false, "epp-split": false, "encode": true, "prefill": true, "conditional-decode": true, "omni-stage": true} {
+		require.Equal(t, want, hasPreDecodeWorkerStage([]config.StepConfig{{Type: stage}, {Type: "decode"}}), stage)
+	}
+	require.False(t, hasPreDecodeWorkerStage([]config.StepConfig{{Type: "decode"}}))
+}
+
+func TestEngine_ZeroValueOpenRequestScope(t *testing.T) {
+	ctx, scope := new(engine.Engine).OpenRequestScope(t.Context())
+	require.Nil(t, scope)
+	require.Same(t, t.Context(), ctx)
+}
+
+const kvReply = `{"kv_transfer_params":{"remote_block_ids":[1]}}`
+const completionReply = `{"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"index":0,"text":"OK","finish_reason":"stop"}]}`
+
+func (d *runAhead) submit(prompt string) {
+	d.post("/v1/completions", fmt.Sprintf(`{"model":"m","prompt":%q,"max_tokens":1}`, prompt))
+}
+
+func (d *runAhead) post(path, body string) {
+	req, err := http.NewRequestWithContext(d.ctx, http.MethodPost, d.url+path, strings.NewReader(body))
+	require.NoError(d.t, err)
+	req.Header.Set(reqcommon.HeaderContentType, reqcommon.ContentTypeJSON)
+	go func() {
+		resp, err := noKeepAlive.Do(req)
+		if err == nil {
+			defer resp.Body.Close()
+			body, readErr := io.ReadAll(resp.Body)
+			if readErr != nil || resp.StatusCode != 200 || !strings.Contains(string(body), "OK") {
+				err = fmt.Errorf("returned %d: %s (%v)", resp.StatusCode, body, readErr)
+			}
+		}
+		d.results <- err
+	}()
+}
+
+type httpScenario struct {
+	name, steps    string
+	status, forced int
+}
+
+func TestRunAhead_HTTPRerun(t *testing.T) {
+	for _, tc := range []httpScenario{
+		{"prefill_abort_rerun", "abort prefill", 0, 0}, {"http_decode_transport_rerun", "prefill drop prefill", 0, 0},
+		{"force_stream_decode_rerun", "prefill drop prefill", 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) { tc.run(t, 0, 1) })
+	}
+}
+
+func TestRunAhead_HTTPFallback(t *testing.T) {
+	for _, tc := range []httpScenario{
+		{"nil_limit", "prefill", 0, 0}, {"forward_204", "probe prefill", 204, 0}, {"forward_412", "probe prefill", 412, 0},
+		{"local_412", "local prefill", 412, 0},
+		{"force_stream_unreadable", "prefill invalid", 0, 1}, {"forced_probe_miss", "probe prefill", 204, 2},
+	} {
+		for suffix, limit := range map[string]int{"_nil": -1, "": 0} {
+			t.Run(tc.name+suffix, func(t *testing.T) { tc.run(t, limit, 0) })
+		}
+	}
+}
+
+func TestRunAhead_Ordinary412(t *testing.T) {
+	d := startRunAheadRouter(t, 0, "", false, 0)
+	d.local412.Store(true)
+	d.submit("hi")
+	require.ErrorContains(t, <-d.results, "returned 412:")
+	require.EqualValues(t, 1, d.admitted.Load())
+}
+
+func (tc httpScenario) run(t *testing.T, limit, reruns int) {
+	t.Helper()
+	d := startRunAheadRouter(t, limit, map[bool]string{true: "probe"}[tc.status > 0], tc.forced > 0, reruns)
+	d.local412.Store(strings.HasPrefix(tc.steps, "local "))
+	d.submit("hi")
+	steps := strings.Fields(tc.steps)
+	for _, step := range steps {
+		switch step {
+		case "prefill", "abort":
+			l := d.next("prefill")
+			require.EqualValues(t, limit+1, d.holds.Load())
+			l.reply(map[string]string{"prefill": kvReply, "abort": `{"choices":[{"index":0,"text":"","finish_reason":"abort"}]}`}[step])
+		case "drop":
+			l := d.next("decode")
+			require.Equal(t, tc.forced > 0, l.stream)
+			conn, _, err := http.NewResponseController(l.ResponseWriter).Hijack()
+			require.NoError(t, err)
+			require.NoError(t, conn.Close())
+			close(l.done)
+		case "probe", "invalid":
+			l := d.next("decode")
+			require.Equal(t, tc.forced > 0, l.stream)
+			l.Header().Set(reqcommon.HeaderContentType, "text/event-stream")
+			l.WriteHeader(max(200, tc.status))
+			l.reply(map[string]string{"invalid": "data: bad-json\n\n"}[step])
+		}
+	}
+	last := d.next("decode")
+	require.Equal(t, tc.forced == 2, last.stream)
+	last.Header().Set(reqcommon.HeaderContentType, map[bool]string{true: "text/event-stream", false: reqcommon.ContentTypeJSON}[last.stream])
+	last.reply(map[bool]string{true: "data: " + completionReply + "\n\ndata: [DONE]\n\n", false: completionReply}[last.stream])
+	require.NoError(t, <-d.results)
+	require.EqualValues(t, map[int]int{-1: len(steps) + 1, 0: 1}[limit], d.admitted.Load())
+}
+
+func TestRunAhead_NoDecodeAndNilLimit(t *testing.T) {
+	for name, limit := range map[string]int{"limit_0_concurrency": 0, "limit_2_concurrency": 2, "limit_0_composite": 0, "nil_limit_unchanged": -1} {
+		t.Run(name, func(t *testing.T) {
+			d := startRunAheadRouter(t, limit, "no_decode_"+name, false, 0)
+			d.submit("hi")
+			require.ErrorContains(t, <-d.results, "returned 503:")
+			require.EqualValues(t, map[int]int{-1: 1}[limit], d.prefills.Load())
+			require.Zero(t, d.acquired.Load())
+		})
+	}
+}
+func TestRunAhead_SGLangRerun(t *testing.T) {
+	stop := &sglangapiv1.FinishReason{Kind: &sglangapiv1.FinishReason_Stop{Stop: &sglangapiv1.FinishStop{}}}
+	success := string(grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Frame{Frame: &sglangapiv1.GenerateResponse{Text: "succeeded", MetaInfo: &sglangapiv1.GenerateMetaInfo{PromptTokens: 3, FinishReason: stop}}}}))
+	failure := string(grpctest.Frame(t, &sglangapiv1.GenerateStreamItem{Item: &sglangapiv1.GenerateStreamItem_Error{Error: &sglangapiv1.GenerateStreamError{Error: &sglangapiv1.ErrorBody{Code: 500, Message: "aborted", Retryable: proto.Bool(true)}}}}))
+	runSGLangRerun := func(t *testing.T, limit int, drive func(*runAhead, workerLeg, workerLeg)) {
+		t.Helper()
+		d := startRunAheadRouter(t, limit, "sglang", false, 1)
+		conn := grpctest.Dial(t, strings.TrimPrefix(d.url, "http://"))
+		ids := &sglangapiv1.TokenIdsOrList{Value: &sglangapiv1.TokenIdsOrList_One{One: &sglangapiv1.TokenIds{Ids: []int64{1, 2, 3}}}}
+		stream, err := sglangapiv1.NewSglangServiceClient(conn).Generate(d.ctx, &sglangapiv1.GenerateRequest{InputIds: ids, Stream: proto.Bool(true)})
+		require.NoError(t, err)
+		drive(d, d.next("prefill"), d.next("decode"))
+		d.next("prefill").reply(success)
+		d.next("decode").reply(success)
+		item, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, "succeeded", item.GetFrame().GetText())
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
+		require.Eventually(t, func() bool { return d.load("prefill") == 0 && d.load("decode") == 0 && d.holds.Load() == 0 }, time.Second, time.Millisecond)
+		require.EqualValues(t, map[int]int{-1: 4, 0: 1}[limit], d.admitted.Load())
+	}
+	for mode, limit := range map[string]int{"nil": -1, "zero": 0} {
+		t.Run("peer_cancel_"+mode, func(t *testing.T) {
+			runSGLangRerun(t, limit, func(d *runAhead, p, dec workerLeg) {
+				p.reply(failure)
+				waitCh(d.ctx, t, dec.canceled)
+				close(dec.done)
+			})
+		})
+		t.Run("empty_eof_"+mode, func(t *testing.T) {
+			runSGLangRerun(t, limit, func(d *runAhead, p, dec workerLeg) {
+				dec.reply("")
+				waitCh(d.ctx, t, d.eos)
+				p.reply(failure)
+			})
+		})
+		t.Run("decode_error_"+mode, func(t *testing.T) {
+			runSGLangRerun(t, limit, func(_ *runAhead, p, dec workerLeg) {
+				p.reply(success)
+				dec.reply(failure)
+			})
+		})
+	}
+}
+
+func waitCh(ctx context.Context, t *testing.T, c <-chan struct{}) {
+	select {
+	case <-c:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func (d *runAhead) checkSaturation(held int, with, without float64) {
+	d.t.Helper()
+	ctx := fwkfc.WithSaturationStage(d.ctx, "decode")
+	ep := []fwkdl.Endpoint{*d.decode.Load()}
+	require.EqualValues(d.t, held, d.holds.Load())
+	require.InDelta(d.t, with, d.detector.Saturation(ctx, ep), 1e-9)
+	require.InDelta(d.t, without, d.detector.Saturation(fwkfc.WithoutStageHolds(ctx), ep), 1e-9)
+}
+
+func (d *runAhead) admit(prompt string) {
+	d.submit(prompt)
+	d.pending = append(d.pending, d.next("prefill"))
+	require.EqualValues(d.t, len(d.pending)+len(d.decoding), d.admitted.Load())
+}
+
+func (d *runAhead) advance(n int) {
+	for _, p := range d.pending[:n] {
+		p.reply(kvReply)
+		d.decoding = append(d.decoding, d.next("decode"))
+	}
+	d.pending = d.pending[n:]
+}
+
+func TestRunAhead_WithoutStageHoldsAndOvershoot(t *testing.T) {
+	start := func(t *testing.T, limit int, mode string) *runAhead {
+		d := startRunAheadRouter(t, limit, mode, false, 0)
+		for range 8 {
+			d.admit("hi")
+		}
+		return d
+	}
+	finish := func(d *runAhead, total int) {
+		d.advance(len(d.pending))
+		for _, l := range d.decoding {
+			l.reply(completionReply)
+			require.NoError(d.t, <-d.results)
+		}
+		require.EqualValues(d.t, total, d.admitted.Load())
+		d.checkSaturation(0, 0, 0)
+	}
+	t.Run("limit_0", func(t *testing.T) {
+		d := start(t, 0, "")
+		d.checkSaturation(8, 1, 0)
+		finish(d, 8)
+	})
+	for name, mode := range map[string]string{"limit_2_overshoot_and_prefix_admitter": "prefix", "limit_2_concurrency_first": "prefix_concurrency_first"} {
+		t.Run(name, func(t *testing.T) {
+			d := start(t, 2, mode)
+			d.advance(6)
+			d.checkSaturation(2, .8, .75)
+			d.advance(2)
+			d.admit(strings.Repeat("cold distinct prefix ", 256))
+			d.admit("hi")
+			d.checkSaturation(2, 1, 1)
+			finish(d, 10)
+		})
+	}
+}
+
+func TestRunAhead_Passthrough(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode  string
+		limit, busy int
+	}{
+		{"limit_0", "", 0, 8}, {"limit_2", "", 2, 8}, {"fail_open", "fail_open", 2, 8}, {"two_holds", "", 2, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := startRunAheadRouter(t, tc.limit, tc.mode, false, 0)
+			for range 8 {
+				d.admit("hi")
+			}
+			d.advance(tc.busy)
+			d.post("/v1/embeddings", `{"model":"m","input":"hi"}`)
+			require.Never(t, func() bool { return d.admitted.Load() > 8 }, 400*time.Millisecond, time.Millisecond)
+			d.advance(len(d.pending))
+			d.decoding[0].reply(completionReply)
+			require.NoError(t, <-d.results)
+			d.next("decode").reply(completionReply)
+			for _, l := range d.decoding[1:] {
+				l.reply(completionReply)
+			}
+			for range 8 {
+				require.NoError(t, <-d.results)
+			}
+			require.EqualValues(t, 9, d.admitted.Load())
+		})
+	}
+}
+
+type probeMissHandler struct {
+	*headerprofile.HeaderProfileHandler
+}
+
+func (h probeMissHandler) ProcessResults(c context.Context, req *fwksched.InferenceRequest, results map[string]*fwksched.ProfileRunResult) (*fwksched.SchedulingResult, error) {
+	if routing.IsConditionalDecode(req.Headers) {
+		return nil, errcommon.Error{Code: errcommon.PreconditionFailed, Msg: "profile cache miss"}
+	}
+	return h.HeaderProfileHandler.ProcessResults(c, req, results)
+}
+
+func TestRunAhead_SchedulerMiss(t *testing.T) {
+	engine.RegisterInTreePlugins()
+	key := headerprofile.HeaderProfileHandlerType
+	orig := fwkplugin.Registry[key]
+	fwkplugin.Registry[key] = func(name string, params *json.Decoder, h fwkplugin.Handle) (fwkplugin.Plugin, error) {
+		plugin, err := orig(name, params, h)
+		if err != nil {
+			return nil, err
+		}
+		return probeMissHandler{plugin.(*headerprofile.HeaderProfileHandler)}, nil
+	}
+	t.Cleanup(func() { fwkplugin.Registry[key] = orig })
+	for _, tc := range []struct {
+		name                     string
+		limit, holds, admissions int
+	}{
+		{"unset", -1, 0, 3},
+		{"limit_0", 0, 1, 1},
+		{"limit_2", 2, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := startRunAheadRouter(t, tc.limit, "probe", false, 0)
+			d.submit("hi")
+			pre := d.next("prefill")
+			require.EqualValues(t, tc.holds, d.holds.Load())
+			pre.reply(kvReply)
+			d.next("decode").reply(completionReply)
+			require.NoError(t, <-d.results)
+			require.EqualValues(t, tc.admissions, d.admitted.Load())
+		})
+	}
 }

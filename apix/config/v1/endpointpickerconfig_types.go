@@ -732,6 +732,15 @@ type FlowControlConfig struct {
 	BandSelectionPolicyPluginRef string `json:"bandSelectionPolicyPluginRef,omitempty"`
 
 	// +optional
+	// RunAheadLimit counts pre-decode work against the decode capacity a router replica observes.
+	// Zero reserves that capacity. A positive limit allows extra requests to start earlier stages
+	// while decode is full. Each replica uses the full limit unless dynamic budgeting supplies
+	// a replica count, in which case the limit is divided by that count and rounded down.
+	// Peer endpoint counts omit local holds for separate decode workers, so even zero cannot
+	// prevent overshoot across replicas.
+	RunAheadLimit *int64 `json:"runAheadLimit,omitempty"`
+
+	// +optional
 	// SaturationDetector specifies which saturation detector plugin to use for both Admission and
 	// Flow Control. If omitted, "utilization-detector" is used by default.
 	SaturationDetector *SaturationDetectorConfig `json:"saturationDetector,omitempty"`
@@ -803,6 +812,9 @@ func (fcc *FlowControlConfig) String() string {
 		parts = append(parts, fmt.Sprintf("SaturationDetector: %v", fcc.SaturationDetector))
 	}
 
+	if fcc.RunAheadLimit != nil {
+		parts = append(parts, fmt.Sprintf("RunAheadLimit: %d", *fcc.RunAheadLimit))
+	}
 	if fcc.EnableEviction {
 		parts = append(parts, "EnableEviction: true")
 	}
