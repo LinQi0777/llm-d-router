@@ -126,3 +126,19 @@ func TestEnvoyDependencyBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestCoordinatorDoesNotImportEPP(t *testing.T) {
+	trackSources(t)
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-f", `{{.ImportPath}} {{join .Deps " "}}`, modulePath+"/pkg/coordinator/...")
+	cmd.Dir, cmd.Env = moduleRoot, append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		t.Fatalf("go list returned %d bytes, error %v", len(out), err)
+	}
+	// asyncbroker uses the six headers from pkg/epp/metadata.
+	for _, dep := range strings.Fields(string(out)) {
+		if strings.HasPrefix(dep+"/", modulePath+"/pkg/epp/") && dep != modulePath+"/pkg/epp/metadata" {
+			t.Errorf("coordinator depends on %s", dep)
+		}
+	}
+}

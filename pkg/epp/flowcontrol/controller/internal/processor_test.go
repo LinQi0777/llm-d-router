@@ -2712,6 +2712,22 @@ func TestProcessor_RequiredStages_CapacityRejection(t *testing.T) {
 	}
 }
 
+func TestProcessor_ExtraRequiredStages(t *testing.T) {
+	t.Run("gates_prefill_only_without_detector_interface", func(t *testing.T) {
+		h := newTestHarness(t, testCleanupTick)
+		p := NewProcessor(h.ctx, "test-pool", h, nil, struct{ flowcontrol.SaturationDetector }{h.saturationDetector}, h.endpointCandidates,
+			usagelimits.DefaultPolicy(), bandselection.DefaultPolicy(), h.clock, testNoEndpointTTL, testCleanupTick, 100, h.logger, nil, flowcontrol.SaturationStageDecode)
+		require.Equal(t, []string{flowcontrol.SaturationStageDecode}, p.requiredStages)
+		require.NoError(t, h.addQueue(testFlow).Add(h.newTestItem("item-1", testFlow, testTTL)))
+		h.endpointCandidates.Candidates = roleEndpoints(bylabel.RolePrefill)
+		assert.False(t, p.dispatchCycle(t.Context()))
+	})
+	t.Run("deduplicates_declared_stage", func(t *testing.T) {
+		decode, prefill := flowcontrol.SaturationStageDecode, flowcontrol.SaturationStagePrefill
+		assert.Equal(t, []string{decode, prefill}, requiredStages(&mockSaturationDetector{RequiredStagesV: []string{decode}}, decode, "", prefill))
+	})
+}
+
 // TestProcessor_OldestQueuedRequestAge verifies the gauge the cleanup sweep exports per priority band: the wait of the
 // oldest item the sweep leaves queued in any of the band's flows, 0 for a band that holds none, and no series for a
 // band the registry removed.
