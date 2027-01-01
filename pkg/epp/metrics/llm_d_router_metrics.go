@@ -772,6 +772,51 @@ var (
 		},
 		[]string{"inference_pool"},
 	)
+
+	llmdFlowControlRunAheadLimit = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_run_ahead_limit",
+			Help:      metricsutil.HelpMsgWithStability("Active adaptive run-ahead limit applied for a pipeline stage.", compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "stage"},
+	)
+
+	llmdFlowControlRunAheadLittlesLawCap = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_run_ahead_littles_law_cap",
+			Help:      metricsutil.HelpMsgWithStability("Little's Law run-ahead ceiling during active control. Otherwise reports the last ceiling, fallback, minimum, maximum, or held limit.", compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "stage"},
+	)
+
+	llmdFlowControlRunAheadDecodeRate = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_run_ahead_decode_rate_per_second",
+			Help:      metricsutil.HelpMsgWithStability("Sliding-window decode completion rate in requests per second used by adaptive run-ahead control.", compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "stage"},
+	)
+
+	llmdFlowControlRunAheadAdjustmentsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_run_ahead_adjustments_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of adaptive run-ahead limit adjustments by reason.", compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "stage", "reason"},
+	)
+
+	llmdFlowControlRunAheadDegraded = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_run_ahead_degraded",
+			Help:      metricsutil.HelpMsgWithStability("Whether adaptive run-ahead control is degraded to the static fallback limit (1 while degraded, 0 otherwise).", compbasemetrics.ALPHA),
+		},
+		[]string{"inference_pool", "stage"},
+	)
 )
 
 // --- llm-d Inference Model Rewrite Metrics ---
@@ -914,6 +959,14 @@ var (
 	DescInferencePoolPerEndpointNixlKVExpiredRequests = prometheus.NewDesc(
 		"llm_d_epp_per_endpoint_nixl_kv_expired_requests_total",
 		metricsutil.HelpMsgWithStability("The number of requests whose KV cache expired before it was read, reported by each underlying endpoint.", compbasemetrics.ALPHA),
+		[]string{
+			"name",
+			"model_server_endpoint",
+		}, nil,
+	)
+	DescInferencePoolPerEndpointNixlDeclinedReads = prometheus.NewDesc(
+		"llm_d_epp_per_endpoint_nixl_declined_reads_total",
+		metricsutil.HelpMsgWithStability("The number of NIXL KV cache reads declined by each underlying endpoint.", compbasemetrics.ALPHA),
 		[]string{
 			"name",
 			"model_server_endpoint",

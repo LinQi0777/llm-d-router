@@ -23,6 +23,7 @@ import (
 	"errors"
 	"math"
 	"math/rand"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,13 +31,22 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/yaml"
 
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
 	fwkfc "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	attrmetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/metrics"
+	extractormetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/extractor/metrics"
+	sourcemetrics "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/metrics"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/filter/bylabel"
+	eppmetrics "github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
 func TestConfigDefaults(t *testing.T) {
@@ -1342,4 +1352,240 @@ func BenchmarkControllerStep(b *testing.B) {
 	for b.Loop() {
 		step()
 	}
+}
+
+func sampledEP(role string, hasRole bool, scrapeTime time.Time, running float64) fwkdl.Endpoint {
+	var labels map[string]string
+	if hasRole {
+		labels = map[string]string{bylabel.RoleLabel: role}
+	}
+	update := fwkdl.NewScalarSampleUpdate(nil, "test-origin", scrapeTime, 0)
+	update.Observe(fwkdl.ScalarFieldRunningRequestsSize, running)
+	return fwkdl.NewEndpoint(
+		&fwkdl.EndpointMetadata{ID: types.NamespacedName{Namespace: "default", Name: "ep"}, Address: "10.0.0.1", Port: "8000", Labels: labels},
+		&fwkdl.Metrics{RunningRequestsSize: int(running), UpdateTime: scrapeTime, ScalarSamples: update.Result()},
+	)
+}
+
+func legacyEP(meta *fwkdl.EndpointMetadata, running int, ts time.Time) fwkdl.Endpoint {
+	return fwkdl.NewEndpoint(meta, &fwkdl.Metrics{RunningRequestsSize: running, UpdateTime: ts})
+}
+
+func sampleEndpoints(t *testing.T, eps []fwkdl.Endpoint, legacy bool, now time.Time) Observation {
+	t.Helper()
+	src, err := NewDatalayerTelemetrySource(DatalayerSourceConfig{
+		Endpoints: func(context.Context) []fwkdl.Endpoint { return eps }, MaxTelemetryAge: 2 * time.Second, AllowLegacyAggregateTimestamps: legacy,
+	})
+	require.NoError(t, err)
+	obs, err := src.Sample(t.Context(), now)
+	require.NoError(t, err)
+	return obs
+}
+
+func TestNewDatalayerTelemetrySourceValidation(t *testing.T) {
+	t.Parallel()
+	eps := func(context.Context) []fwkdl.Endpoint { return nil }
+	for _, tt := range []struct {
+		name string
+		cfg  DatalayerSourceConfig
+	}{
+		{"nil_endpoints", DatalayerSourceConfig{MaxTelemetryAge: time.Second}},
+		{"zero_max_age", DatalayerSourceConfig{Endpoints: eps, MaxTelemetryAge: 0}},
+		{"negative_max_age", DatalayerSourceConfig{Endpoints: eps, MaxTelemetryAge: -time.Second}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := NewDatalayerTelemetrySource(tt.cfg)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestDatalayerTelemetrySourcePartition(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	nilMeta := sampledEP("", false, now.Add(-2*time.Second), 1)
+	nilMeta.UpdateMetadata(nil)
+	eps := []fwkdl.Endpoint{
+		nil, nilMeta,
+		sampledEP(bylabel.RolePrefill, true, now, 10), sampledEP(bylabel.RoleEncodePrefill, true, now, 10),
+		sampledEP(bylabel.RoleDecode, true, now, 2), sampledEP("", false, now, 3),
+		sampledEP(bylabel.RolePrefillDecode, true, now, 1), sampledEP(bylabel.RoleEncodePrefillDecode, true, now, 2),
+		sampledEP(bylabel.RoleEncode, true, now, 99), sampledEP("other", true, now, 99),
+	}
+	assert.Equal(t, Observation{DecodeEndpointCount: 5, ActiveDecode: 9, TelemetryFresh: true}, sampleEndpoints(t, eps, false, now))
+}
+
+func TestDatalayerTelemetrySourceSample(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+	meta := &fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000"}
+	emptySamples := &fwkdl.ScalarSamples{}
+	nilMeta, nilMetrics := legacyEP(nil, 1, now), fwkdl.NewEndpoint(meta, nil)
+	nilMeta.UpdateMetadata(nil)
+	nilMetrics.UpdateMetrics(nil)
+
+	t.Run("zero_now_fresh_scalar", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			obs := sampleEndpoints(t, []fwkdl.Endpoint{sampledEP(bylabel.RoleDecode, true, time.Now(), 4)}, false, time.Time{})
+			assert.True(t, obs.TelemetryFresh && obs.ActiveDecode == 4)
+		})
+	})
+	for _, tt := range []struct {
+		name       string
+		eps        []fwkdl.Endpoint
+		wantActive int64
+	}{
+		{"legacy_opt_in_fresh", []fwkdl.Endpoint{nil, legacyEP(meta, 2, now)}, 2},
+		{"legacy_nil_metadata_defaults_decode", []fwkdl.Endpoint{nilMeta}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			obs := sampleEndpoints(t, tt.eps, true, now)
+			assert.True(t, obs.TelemetryFresh && obs.ActiveDecode == tt.wantActive)
+		})
+	}
+	for _, tt := range []struct {
+		name   string
+		legacy bool
+		now    time.Time
+		eps    []fwkdl.Endpoint
+	}{
+		{"empty_decode_pool", false, now, nil},
+		{"stale_decode_sample", false, now, []fwkdl.Endpoint{sampledEP(bylabel.RoleDecode, true, now.Add(-2*time.Second-time.Nanosecond), 1)}},
+		{"missing_running_scalar_sample", false, now, []fwkdl.Endpoint{fwkdl.NewEndpoint(meta, &fwkdl.Metrics{ScalarSamples: emptySamples})}},
+		{"nan_running_sample", false, now, []fwkdl.Endpoint{sampledEP(bylabel.RoleDecode, true, now, math.NaN())}},
+		{"inf_running_sample", false, now, []fwkdl.Endpoint{sampledEP(bylabel.RoleDecode, true, now, math.Inf(1))}},
+		{"negative_running_sample", false, now, []fwkdl.Endpoint{sampledEP(bylabel.RoleDecode, true, now, -1)}},
+		{"single_running_overflow", false, now, []fwkdl.Endpoint{sampledEP("", false, now, math.Exp2(63))}},
+		{"sum_running_overflow", false, now, []fwkdl.Endpoint{sampledEP("", false, now, math.Exp2(62)), sampledEP("", false, now, math.Exp2(62))}},
+		{"mixed_fresh_and_stale", false, now, []fwkdl.Endpoint{sampledEP("", false, now, 3), sampledEP("", false, now.Add(-3*time.Second), 2)}},
+		{"nil_metrics", false, now, []fwkdl.Endpoint{nilMetrics}},
+		{"nil_scalar_samples_default_fails_closed", false, now, []fwkdl.Endpoint{legacyEP(meta, 2, now)}},
+		{"legacy_zero_now_stale", true, time.Time{}, []fwkdl.Endpoint{legacyEP(meta, 2, time.Unix(1, 0))}},
+		{"legacy_zero_update_time", true, now, []fwkdl.Endpoint{legacyEP(meta, 2, time.Time{})}},
+		{"legacy_negative_running", true, now, []fwkdl.Endpoint{legacyEP(meta, -1, now)}},
+		{"legacy_nil_metrics", true, now, []fwkdl.Endpoint{nilMetrics}},
+		{"legacy_running_overflow", true, now, []fwkdl.Endpoint{legacyEP(meta, math.MaxInt/2+1, now), legacyEP(meta, math.MaxInt/2+1, now)}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.False(t, sampleEndpoints(t, tt.eps, tt.legacy, tt.now).TelemetryFresh)
+		})
+	}
+}
+
+func TestDatalayerDecodeTokenCounter(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	ep := func(value float64, age time.Duration) fwkdl.Endpoint {
+		u := fwkdl.NewScalarSampleUpdate(nil, "test-origin", now.Add(-age), 1)
+		u.ObserveCustom("generated", value)
+		fresh := fwkdl.NewScalarSampleUpdate(u.Result(), "test-origin", now, 1)
+		fresh.Observe(fwkdl.ScalarFieldRunningRequestsSize, 1)
+		return fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{}, &fwkdl.Metrics{ScalarSamples: fresh.Result()})
+	}
+	nonScalar := sampledEP("", false, now, 1)
+	nonScalar.GetAttributes().Put(attrmetrics.ScalarMetricDataKey("generated"), attrmetrics.MultiClusterFlowControl{})
+	first := ep(40, 0)
+	nilMetrics := fwkdl.NewEndpoint(nil, nil)
+	nilMetrics.UpdateMetrics(nil)
+	noTokens := Observation{DecodeEndpointCount: 2, ActiveDecode: 2, TelemetryFresh: true}
+	sum := noTokens
+	sum.HasDecodeTokens, sum.DecodeTokensTotal = true, 65
+	for _, tc := range []struct {
+		key, name     string
+		first, second fwkdl.Endpoint
+		want          Observation
+	}{
+		{"", "unset", first, ep(25, 0), noTokens},
+		{"generated", "sum", first, ep(25, 0), sum},
+		{"generated", "stale", first, ep(25, 3*time.Second), noTokens},
+		{"generated", "missing", first, sampledEP("", false, now, 1), noTokens},
+		{"generated", "non_scalar", first, nonScalar, noTokens},
+		{"generated", "negative", first, ep(-1, 0), noTokens},
+		{"generated", "infinite", first, ep(math.Inf(1), 0), noTokens},
+		{"generated", "nan", first, ep(math.NaN(), 0), noTokens},
+		{"generated", "sum_overflow", ep(math.MaxFloat64, 0), ep(math.MaxFloat64, 0), noTokens},
+		{"generated", "nil_metrics", first, nilMetrics, Observation{DecodeEndpointCount: 2, ActiveDecode: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, err := NewDatalayerTelemetrySource(DatalayerSourceConfig{
+				Endpoints: func(context.Context) []fwkdl.Endpoint {
+					return []fwkdl.Endpoint{tc.first, tc.second, sampledEP(bylabel.RolePrefill, true, now, 2)}
+				},
+				MaxTelemetryAge: 2 * time.Second, DecodeTokensAttributeKey: tc.key,
+			})
+			require.NoError(t, err)
+			obs, err := src.Sample(t.Context(), now)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, obs)
+		})
+	}
+}
+
+func TestDatalayerTelemetrySourceMappingReset(t *testing.T) {
+	t.Parallel()
+	plugin, err := extractormetrics.CoreMetricsExtractorFactory("core", nil, nil)
+	require.NoError(t, err)
+	ext := plugin.(*extractormetrics.Extractor)
+	g := func(v float64) *dto.MetricFamily {
+		return &dto.MetricFamily{Type: dto.MetricType_GAUGE.Enum(), Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: ptr.To(v)}}}}
+	}
+	payload := sourcemetrics.PrometheusMetricMap{"vllm:num_requests_waiting": g(1), "vllm:num_requests_running": g(2), "vllm:kv_cache_usage_perc": g(0.25)}
+	ep := fwkdl.NewEndpoint(&fwkdl.EndpointMetadata{Address: "10.0.0.1", Port: "8000", Labels: map[string]string{extractormetrics.DefaultEngineTypeLabelKey: "vllm", bylabel.RoleLabel: bylabel.RoleDecode}}, nil)
+	now := time.Now()
+	require.NoError(t, ext.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: payload, Endpoint: ep, ScrapeTime: now}))
+	assert.Equal(t, Observation{DecodeEndpointCount: 1, ActiveDecode: 2, TelemetryFresh: true}, sampleEndpoints(t, []fwkdl.Endpoint{ep}, false, now))
+
+	later := now.Add(time.Second)
+	meta := *ep.GetMetadata()
+	meta.Labels = map[string]string{extractormetrics.DefaultEngineTypeLabelKey: "sglang", bylabel.RoleLabel: bylabel.RoleDecode}
+	ep.UpdateMetadata(&meta)
+	_ = ext.Extract(t.Context(), fwkdl.PollInput[sourcemetrics.PrometheusMetricMap]{Payload: sourcemetrics.PrometheusMetricMap{}, Endpoint: ep, ScrapeTime: later})
+	require.Nil(t, ep.GetMetrics().ScalarSamples)
+	assert.False(t, sampleEndpoints(t, []fwkdl.Endpoint{ep}, false, later).TelemetryFresh)
+}
+
+func TestPrometheusObserver(t *testing.T) {
+	eppmetrics.Register()
+	eppmetrics.Reset()
+	t.Cleanup(eppmetrics.Reset)
+	obs := NewPrometheusObserver("pool-runahead", "decode")
+	for _, d := range []Decision{
+		{Limit: 6, PrevLimit: 4, LittlesLawCap: 16, DecodeRate: 2, Changed: true, Reason: ReasonRateTarget},
+		{Limit: 6, PrevLimit: 6, LittlesLawCap: 16, DecodeRate: 2, Changed: false, Reason: ReasonHold},
+		{Limit: 6, PrevLimit: 5, LittlesLawCap: 16, DecodeRate: 2, Changed: true, Reason: ReasonHold},
+		{Limit: 6, PrevLimit: 5, LittlesLawCap: 16, DecodeRate: 2, Changed: true, Reason: ""},
+	} {
+		obs.Observe(d)
+	}
+	gather := func() map[string]float64 {
+		families, err := ctrlmetrics.Registry.Gather()
+		require.NoError(t, err)
+		got := make(map[string]float64)
+		for _, fam := range families {
+			if !strings.HasPrefix(fam.GetName(), "llm_d_epp_flow_control_run_ahead_") {
+				continue
+			}
+			for _, m := range fam.GetMetric() {
+				if g := m.GetGauge(); g != nil {
+					got[fam.GetName()] = g.GetValue()
+				} else if c := m.GetCounter(); c != nil {
+					got[fam.GetName()] += c.GetValue()
+				}
+			}
+		}
+		return got
+	}
+	assert.Equal(t, map[string]float64{
+		"llm_d_epp_flow_control_run_ahead_limit": 6, "llm_d_epp_flow_control_run_ahead_littles_law_cap": 16,
+		"llm_d_epp_flow_control_run_ahead_decode_rate_per_second": 2, "llm_d_epp_flow_control_run_ahead_degraded": 0,
+		"llm_d_epp_flow_control_run_ahead_adjustments_total": 1,
+	}, gather())
+	obs.Observe(Decision{Limit: 4, PrevLimit: 4, LittlesLawCap: 16, DecodeRate: 0, Changed: false, Reason: ReasonDegradedStatic})
+	assert.Equal(t, 1.0, gather()["llm_d_epp_flow_control_run_ahead_adjustments_total"])
+	obs.Close()
+	assert.Empty(t, gather())
 }
