@@ -28,6 +28,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/model"
 )
 
@@ -154,6 +155,29 @@ func (s *metricSpec) disjointFrom(other *metricSpec) bool {
 		return false
 	}
 	return conflicts(s.labels, other.labels, other.notLabels) || conflicts(other.labels, nil, s.notLabels)
+}
+
+func labelValue(labels []*dto.LabelPair, name string) (string, bool) {
+	for _, lp := range labels {
+		if lp.GetName() == name {
+			return lp.GetValue(), true
+		}
+	}
+	return "", false
+}
+
+func (s *metricSpec) labelsMatch(metricLabels []*dto.LabelPair) bool {
+	for name, want := range s.labels {
+		if actual, _ := labelValue(metricLabels, name); actual != want {
+			return false
+		}
+	}
+	for name, excl := range s.notLabels {
+		if actual, _ := labelValue(metricLabels, name); actual == excl {
+			return false
+		}
+	}
+	return true
 }
 
 func putMatcher(m *map[string]string, label, value, kind, spec string) error {

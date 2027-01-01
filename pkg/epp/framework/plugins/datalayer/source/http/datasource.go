@@ -48,7 +48,10 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
 )
 
-var ErrExtractorTypeMismatch = errors.New("extractor type mismatch")
+var (
+	ErrExtractorTypeMismatch   = errors.New("extractor type mismatch")
+	ErrFixedScrapePathRequired = errors.New("extractor requires a fixed scrape path")
+)
 
 // defaultStepTimeout bounds each Poll and each Extract independently so a slow
 // extractor cannot starve sibling extractors of their tick budget.
@@ -617,16 +620,15 @@ func (s *HTTPDataSource[T]) ScrapeHost(meta *fwkdl.EndpointMetadata) (host strin
 
 // Poll fetches and parses one tick. Exposed for tests; runtime uses Dispatch.
 func (s *HTTPDataSource[T]) Poll(ctx context.Context, ep fwkdl.Endpoint) (T, error) {
-	data, _, err := s.poll(ctx, ep)
+	data, _, err := s.poll(ctx, ep.GetMetadata())
 	return data, err
 }
 
 // poll is Poll that also returns when a shared scrape (sharedScrapeTTL) was
 // fetched: the earliest fetch across the endpoint's paths. A cached result
 // keeps the time of the fetch that produced it. Zero when nothing is shared.
-func (s *HTTPDataSource[T]) poll(ctx context.Context, ep fwkdl.Endpoint) (T, time.Time, error) {
+func (s *HTTPDataSource[T]) poll(ctx context.Context, meta *fwkdl.EndpointMetadata) (T, time.Time, error) {
 	var zero T
-	meta := ep.GetMetadata()
 	target := s.getEndpoint(meta)
 	paths, err := s.endpointPaths(meta)
 	if err != nil {
@@ -799,7 +801,8 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 		return fwkdl.ErrPollSkipped
 	}
 	pollCtx, cancelPoll := context.WithTimeout(ctx, defaultStepTimeout)
-	data, scrapeTime, err := s.poll(pollCtx, ep)
+	meta := ep.GetMetadata()
+	data, scrapeTime, err := s.poll(pollCtx, meta)
 	cancelPoll()
 	if err != nil {
 		var status *statusError
@@ -813,7 +816,7 @@ func (s *HTTPDataSource[T]) Dispatch(ctx context.Context, ep fwkdl.Endpoint) err
 	s.mu.RLock()
 	exts := slices.Clone(s.exts)
 	s.mu.RUnlock()
-	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime}
+	in := fwkdl.PollInput[T]{Payload: data, Endpoint: ep, ScrapeTime: scrapeTime, ScrapeMetadata: meta}
 	for _, ext := range exts {
 		if ctx.Err() != nil {
 			return nil
@@ -855,6 +858,10 @@ func (s *HTTPDataSource[T]) runExtractor(ctx context.Context, ext fwkdl.PollingE
 	}
 }
 
+type fixedPathExtractor interface {
+	RequiresFixedScrapePath() bool
+}
+
 // AppendExtractor binds ext as a typed PollingExtractor[T]. Duplicate-Type detection
 // is the caller's responsibility (see runtime.Configure); this is a pure append.
 func (s *HTTPDataSource[T]) AppendExtractor(ext fwkplugin.Plugin) error {
@@ -862,6 +869,9 @@ func (s *HTTPDataSource[T]) AppendExtractor(ext fwkplugin.Plugin) error {
 	if !ok {
 		return fmt.Errorf("%w: extractor %s: expected %s, got %T",
 			ErrExtractorTypeMismatch, ext.TypedName(), reflect.TypeFor[fwkdl.PollingExtractor[T]](), ext)
+	}
+	if fixed, ok := ext.(fixedPathExtractor); ok && s.pathsLabel != "" && fixed.RequiresFixedScrapePath() {
+		return fmt.Errorf("%w: endpoint label %q selects the scrape paths", ErrFixedScrapePathRequired, s.pathsLabel)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -56,6 +56,9 @@ type PollInput[D any] struct {
 	// between endpoints reports the time of that fetch, which can be earlier
 	// than this poll. Zero when the source does not report it.
 	ScrapeTime time.Time
+	// ScrapeMetadata is the read-only endpoint metadata used to select the
+	// target for this poll. Nil when the source does not report it.
+	ScrapeMetadata *EndpointMetadata
 }
 
 // EndpointExtractor is the typed contract for endpoint-lifecycle extractors.

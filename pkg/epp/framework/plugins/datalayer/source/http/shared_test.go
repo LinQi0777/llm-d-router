@@ -686,7 +686,7 @@ func TestSlotSharedScrape_PollWithoutSlotIsNotShared(t *testing.T) {
 	cl := newCountingClient()
 	ds, _ := newSlotDS(t, cl)
 	for i, ep := range rankEndpoints("10.0.0.1:9080", 3) {
-		got, at, err := ds.poll(t.Context(), ep)
+		got, at, err := ds.poll(t.Context(), ep.GetMetadata())
 		require.NoError(t, err)
 		assert.Equal(t, i+1, got)
 		assert.Zero(t, at)

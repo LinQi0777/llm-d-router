@@ -18,6 +18,7 @@ package specaccept
 
 import (
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,10 @@ const (
 	phaseExpired
 )
 
+var phaseNames = [...]string{phaseCold: "cold", phaseFreshWindow: "fresh_window", phaseExpired: "expired"}
+
+func (p windowPhase) String() string { return phaseNames[p] }
+
 type stateTransition uint8
 
 const (
@@ -44,18 +49,51 @@ const (
 	transitionOutOfOrder
 )
 
+var transitionNames = [...]string{
+	transitionNoop: "noop", transitionBaseline: "baseline", transitionPooled: "pooled",
+	transitionWindowUpdated: "window_updated", transitionReset: "reset", transitionOutOfOrder: "out_of_order",
+}
+
+func (t stateTransition) String() string { return transitionNames[t] }
+
+type ownerID struct {
+	ptr       *fwkdl.Attributes
+	customGen uint64
+}
+
+func (o ownerID) valid() bool { return o.ptr != nil || o.customGen != 0 }
+
+type genToken struct{ gen uint64 }
+
+func (t genToken) Clone() fwkdl.Cloneable { return t }
+
+type metaIdentity struct {
+	address, port, metricsHost string
+	rankFilterActive           bool
+	rankIndex                  int
+}
+
 type publishedRate struct {
 	value   float64
 	refTime time.Time
 }
 
 type endpointState struct {
-	initialized                         bool
+	// Identity fields are immutable once created and checked under Extractor.mu.
+	owner ownerID
+	meta  metaIdentity
+
+	// mu guards retired and write-side counter tracking. Never acquire Extractor.mu while holding mu.
+	mu                                  sync.Mutex
+	retired, initialized                bool
 	prevAccepted, prevDraft             float64
 	pendingAccepted, pendingDraft, ewma float64
 	phase                               windowPhase
 	lastWindowUpdate, lastDraftProgress time.Time
 	lastSeen                            time.Time
+	attrBound                           atomic.Bool
+	lastSeenUnixNano                    atomic.Int64
+	lastScrapeUnixNano                  atomic.Int64
 	published                           atomic.Pointer[publishedRate]
 }
 
