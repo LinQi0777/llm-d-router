@@ -440,7 +440,7 @@ func TestFullDuplexStreamed_GRPC_KubeInferenceObjectiveRequest(t *testing.T) {
 
 			responses, err := fwkepp.StreamedRequest(t, h.Client, tc.requests, len(tc.wantResponses))
 			require.NoError(t, err)
-			removeFlowQueueDuration(responses)
+			removeFlowControlResponseHeaders(responses)
 
 			if diff := cmp.Diff(tc.wantResponses, responses,
 				protocmp.Transform(),
@@ -635,7 +635,7 @@ func TestFullDuplexStreamed_SGLangGRPC(t *testing.T) {
 
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
-		removeFlowQueueDuration(responses)
+		removeFlowControlResponseHeaders(responses)
 		if diff := cmp.Diff(wantResponses, responses,
 			protocmp.Transform(),
 			protocmp.SortRepeated(func(a, b *configPb.HeaderValueOption) bool {
@@ -894,7 +894,7 @@ func TestFullDuplexStreamed_VllmInference(t *testing.T) {
 
 		responses, err := fwkepp.StreamedRequest(t, h.Client, reqs, len(wantResponses))
 		require.NoError(t, err)
-		removeFlowQueueDuration(responses)
+		removeFlowControlResponseHeaders(responses)
 		if diff := cmp.Diff(wantResponses, responses,
 			protocmp.Transform(),
 			protocmp.SortRepeated(func(a, b *configPb.HeaderValueOption) bool {

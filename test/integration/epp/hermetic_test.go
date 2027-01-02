@@ -52,6 +52,16 @@ const (
 
 func TestMain(m *testing.M) { os.Exit(eppharness.Run(m)) }
 
+func TestFlowControlSaturationStageHeader(t *testing.T) {
+	h := eppharness.NewTestHarness(t.Context(), t, eppharness.WithStandardMode()).WithBaseResources()
+	h.WithPods([]eppharness.PodState{eppharness.P(0, 1, 0.2, modelMyModelTarget)}).
+		WaitForSync(1, modelMyModel).WaitForReadyPodsMetric(1)
+
+	headers := sendRequestGetResponseHeaders(t, h, nil)
+	require.NotEmpty(t, headerValue(headers, metadata.FlowQueueDurationHeaderKey), "expected flow-control admission")
+	require.Regexp(t, `^(prefill|decode|effective);sat=[0-9]\.[0-9]{2}$`, headerValue(headers, metadata.FlowSaturationStageHeaderKey))
+}
+
 func TestFullDuplexStreamed_KubeInferenceObjectiveRequest(t *testing.T) {
 	// executionModes defines the permutations of EPP deployment modes to test.
 	executionModes := []struct {
@@ -484,7 +494,7 @@ dataLayer:
 						removeW3CTraceContextHeaders(responses)
 						asUntracedAttributionHandoff(responses[0])
 					}
-					removeFlowQueueDuration(responses)
+					removeFlowControlResponseHeaders(responses)
 
 					if diff := cmp.Diff(tc.wantResponses, responses,
 						protocmp.Transform(),
@@ -640,13 +650,13 @@ func removeW3CTraceContextHeaders(responses []*extProcPb.ProcessingResponse) {
 	}
 }
 
-// removeFlowQueueDuration removes the response header with the time that the
-// request spent in flow control, because the value differs between runs.
-func removeFlowQueueDuration(responses []*extProcPb.ProcessingResponse) {
+// Queue duration and saturation vary by dispatch and are checked separately.
+func removeFlowControlResponseHeaders(responses []*extProcPb.ProcessingResponse) {
 	for _, resp := range responses {
 		if mutation := resp.GetResponseHeaders().GetResponse().GetHeaderMutation(); mutation != nil {
 			mutation.SetHeaders = slices.DeleteFunc(mutation.GetSetHeaders(), func(h *configPb.HeaderValueOption) bool {
-				return h.GetHeader().GetKey() == metadata.FlowQueueDurationHeaderKey
+				key := h.GetHeader().GetKey()
+				return key == metadata.FlowQueueDurationHeaderKey || key == metadata.FlowSaturationStageHeaderKey
 			})
 		}
 	}
